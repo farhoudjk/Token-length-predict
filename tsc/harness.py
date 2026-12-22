@@ -84,8 +84,14 @@ class Run:
     def now(self): return time.perf_counter() - self.t0
 
     async def metrics(self, g):
-        async with self.http.get(f"http://127.0.0.1:{PORTS[g]}/metrics") as r:
-            txt = await r.text()
+        for k in range(5):                       # telemetry reads are idempotent, so retry a dropped connection
+            try:
+                async with self.http.get(f"http://127.0.0.1:{PORTS[g]}/metrics") as r:
+                    txt = await r.text()
+                break
+            except aiohttp.ClientError:
+                if k == 4: raise
+                await asyncio.sleep(0.05)
         d = {}
         for l in txt.splitlines():
             if l.startswith("vllm:"):
@@ -211,7 +217,7 @@ class Run:
 
     async def go(self):
         self.tasks = []; self.paper = self.method == "TAILOR_PAPER"
-        conn = aiohttp.TCPConnector(limit=0)
+        conn = aiohttp.TCPConnector(limit=0, keepalive_timeout=2)   # below uvicorn's 5 s, avoids reuse races
         async with aiohttp.ClientSession(connector=conn, timeout=aiohttp.ClientTimeout(total=3600),
                                          read_bufsize=2**18) as self.http:
             m0 = [await self.metrics(g) for g in (0, 1)]
@@ -233,7 +239,10 @@ class Run:
             while any(r.get("gpu") is None and r.get("tier") != 3 for r in self.rec): await asyncio.sleep(0.01)
             self.all_arrived.set()
             if dr: await dr
-            await asyncio.gather(*self.tasks)
+            work = asyncio.gather(*self.tasks)
+            await asyncio.wait([work, mon], return_when=asyncio.FIRST_COMPLETED)
+            if mon.done(): work.cancel(); mon.result(); raise RuntimeError("monitor stopped early")
+            await work
             wall = self.now(); self.stop.set(); await mon
             await asyncio.sleep(0.5)
             m1 = [await self.metrics(g) for g in (0, 1)]
