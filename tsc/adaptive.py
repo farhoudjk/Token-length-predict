@@ -1,0 +1,184 @@
+"""Adaptive knees: TAILOR whose per-GPU admission limits move at run time.
+
+python adaptive.py MODEL [smoke|quick]     (resumable: finished runs are skipped)
+quick = rates 40 and 72, one repetition; the full study then reuses those runs
+
+Every PERIOD, per GPU:
+  CUT   limit x0.8   if KV >= 0.90 or a preemption happened   (then wait COOLDOWN)
+  HOLD               if time per token > target, or KV forecast HORIZON seconds ahead >= 0.90
+  RAISE limit +STEP  if requests wait in the dispatcher queue and the limit is what blocks them
+The forecast adds, for every running request, the tokens it is expected to still produce within HORIZON,
+using the length distribution of its class measured on the profiling pool (never the evaluation pool).
+
+TAILOR_ADAPT     classes from the TAILOR classifier
+TAILOR_ADAPT_NC  same controller and start, no classes (round-robin preference, one length distribution)
+TAILOR_ADAPT_OR  same, true classes: majority outcome of independent rep-100 generations. Upper bound, not deployable.
+"""
+import harness
+from harness import *
+from campaign import RATES, STATIC, burst, profile
+from preserve import Predictor
+
+CEIL, FLOOR, PERIOD, STEP, CUT, COOLDOWN, HORIZON = 640, 64, 0.5, 16, 0.8, 5.0, 10.0
+WIDE = [400, 500, 640]
+TARGETS = [0.10, 0.125, 0.15, 0.20]       # s per token; chosen on rep 100 only
+CTX = {}                                  # start knees, target, length tables, oracle classes
+
+
+def remaining_table(lens):
+    """E[further tokens | already produced n] for n = 0..MAX_OUT"""
+    L = np.sort(np.asarray(lens)); out = np.zeros(MAX_OUT + 2)
+    for n in range(MAX_OUT + 2):
+        t = L[L > n]; out[n] = (t - n).mean() if len(t) else 0
+    return out
+
+
+class ARun(Run):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.adapt = self.method.startswith("TAILOR_ADAPT"); self.trace = []; self.last = [None, None]
+        if self.adapt:
+            self.M = list(CTX["start"]); self.on = [set(), set()]
+            self.tab = CTX["tables"][self.method]
+
+    async def metrics(self, g):
+        d = await super().metrics(g); self.last[g] = (time.perf_counter(), d); return d
+
+    async def send(self, i, g, prio=0, pred_len=None):
+        if not self.adapt: return await super().send(i, g, prio, pred_len)
+        self.on[g].add(i)
+        try: await super().send(i, g, prio, pred_len)
+        finally: self.on[g].discard(i)
+
+    async def handle(self, i):
+        if self.method == "TAILOR_ADAPT_NC":
+            self.rec[i]["p_long"] = 0.; return await self.tailor(i, i % 2)
+        if self.method == "TAILOR_ADAPT_OR":
+            c = CTX["oracle"][i]; self.rec[i]["p_long"] = float(c); return await self.tailor(i, c)
+        await super().handle(i)
+
+    async def tailor(self, i, pref, load_aware=True):
+        if not self.adapt: return await super().tailor(i, pref, load_aware)
+        alt = 1 - pref; g = None
+        if self.score(pref) <= self.score(alt): g = pref
+        elif self.score(alt) < THETA: g = alt
+        # the limit is enforced here (the server allows CEIL), and nobody overtakes the queue
+        if g is None or self.active[g] >= self.M[g] or not self.queue.empty():
+            self.n_over += 1; self.rec[i]["tier"] = 3; await self.queue.put(i); return
+        if g == alt: self.n_spill += 1; self.rec[i]["tier"] = 2
+        await self.tracked(i, g)
+
+    def forecast(self, g, itl):
+        can = HORIZON / itl if itl else 0
+        grow = sum(min(can, self.tab[int(self.rec[i]["p_long"] > .5)][min(self.prog[i], MAX_OUT)]) for i in self.on[g])
+        return self.kv[g] + grow / self.kv_tokens
+
+    async def control(self):
+        hist = [[], []]; cool = [0., 0.]; pre = [self.last[g][1]["num_preemptions_total"] for g in (0, 1)]
+        while True:
+            await asyncio.sleep(PERIOD); now = self.now()
+            for g in (0, 1):
+                t, d = self.last[g]; h = hist[g]
+                h.append((t, d["generation_tokens_total"], d["num_requests_running"])); del h[:-7]      # 3 s window, smooths prefill spikes
+                dt, dn = h[-1][0] - h[0][0], h[-1][1] - h[0][1]
+                itl = float(np.mean([x[2] for x in h])) * dt / dn if dn > 0 else 0.
+                fut = self.forecast(g, itl); p = d["num_preemptions_total"]; act = "-"
+                if (p > pre[g] or self.kv[g] >= DELTA_KV):
+                    if now >= cool[g]:
+                        self.M[g] = max(FLOOR, int(CUT * min(self.M[g], self.active[g]))); cool[g] = now + COOLDOWN; act = "cut"
+                elif itl > CTX["target"][self.method]: act = "hold_speed"
+                elif fut >= DELTA_KV: act = "hold_kv"
+                elif not self.queue.empty() and self.active[g] >= .95 * self.M[g] and self.M[g] < CEIL and now >= cool[g]:
+                    self.M[g] = min(CEIL, self.M[g] + STEP); act = "raise"
+                pre[g] = p
+                self.trace.append([round(now, 2), g, self.M[g], self.active[g], round(itl, 4), round(self.kv[g], 3),
+                                   round(fut, 3), self.queue.qsize(), act])
+
+    async def drain_guarded(self):
+        if not self.adapt: return await super().drain_guarded()
+        c = asyncio.create_task(self.control())
+        await super().drain_guarded()
+        if c.done(): c.result()                    # surface a controller crash: the run is then not saved
+        c.cancel()
+
+    async def go(self):
+        d = await super().go()
+        if self.adapt:
+            d["trace"] = self.trace
+            d["ctl"] = dict(start=CTX["start"], target=CTX["target"][self.method], ceil=CEIL, step=STEP, cut=CUT,
+                            period=PERIOD, cooldown=COOLDOWN, horizon=HORIZON)
+        return d
+
+
+harness.Run = ARun                                 # execute() builds this class
+
+
+def load(model, tag, meth, M, rate, rep):
+    return json.load(open(OUT / model / f"{tag}__{meth}__M{M[0]}-{M[1]}__r{rate}__s{rep}.json"))
+
+
+def pick(c):
+    """key with the lowest sum of normalised ttft95, ttft99, e2e95 (same rule as the static baseline)"""
+    K = ("ttft95", "ttft99", "e2e95"); mn = {k: min(v[k] for v in c.values()) for k in K}
+    return min(c, key=lambda m: sum(c[m][k] / mn[k] for k in K))
+
+
+async def lengths(model, clf):
+    """Output lengths of the profiling pool, split by predicted and by true class."""
+    f = OUT / model / "profile_lens.json"; P = load_prompts(model, "profile")
+    if not f.exists():
+        async with Servers(model, [CEIL, CEIL]) as sv:
+            (_, a), (_, b) = await asyncio.gather(burst(sv, 0, P[::2]), burst(sv, 1, P[1::2]))
+        L = [0] * len(P); L[::2] = a; L[1::2] = b; json.dump(L, open(f, "w"))
+    L = np.array(json.load(open(f))); pl = np.array([clf.predict(p["prompt"]) > .5 for p in P]); tl = L > MODELS[model]["theta"]
+    print(f"profile pool: classifier accuracy {np.mean(pl == tl):.2f} (always-majority {max(tl.mean(), 1 - tl.mean()):.2f}); "
+          f"mean tokens predicted S/L {L[~pl].mean():.0f}/{L[pl].mean():.0f}, true S/L {L[~tl].mean():.0f}/{L[tl].mean():.0f}", flush=True)
+    T = remaining_table
+    return {"TAILOR_ADAPT": (T(L[~pl]), T(L[pl])), "TAILOR_ADAPT_NC": (T(L), T(L)), "TAILOR_ADAPT_OR": (T(L[~tl]), T(L[tl]))}
+
+
+async def main(model, smoke, quick=False):
+    clf = Classifier(MODELS[model]["clf"]); reqs = load_prompts(model, "eval"); prof = await profile(model)
+    CTX["start"] = [prof["M_short"], prof["M_long"]]; CTX["tables"] = await lengths(model, clf)
+    AD = ["TAILOR_ADAPT", "TAILOR_ADAPT_NC", "TAILOR_ADAPT_OR"]; CTX["target"] = dict.fromkeys(AD, 0.15)
+
+    async def batch(M, jobs):
+        todo = [j for j in jobs if not (OUT / model / f"{j[0]}__{j[1]}__M{M[0]}-{M[1]}__r{j[2]}__s{j[3]}.json").exists()]
+        if not todo: return
+        async with Servers(model, M) as sv:
+            for tag, meth, rate, rep, *tg in todo:
+                if tg: CTX["target"][meth] = tg[0]
+                for attempt in range(2):
+                    try: await execute(sv, model, meth, rate, rep, tag, clf, None, reqs); break
+                    except (RuntimeError, aiohttp.ClientError) as e:
+                        print("  !! run failed", tag, meth, rate, rep, repr(e), flush=True); await asyncio.sleep(20)
+
+    C = [CEIL, CEIL]
+    def oracle():
+        n = [[r["n_out"] for r in load(model, "sweep", "STATIC_RR", [m, m], r, 100)["requests"]] for m in STATIC for r in RATES]
+        # rep-100 runs share request seeds across M and rate but diverge through batching; none is a reported run
+        return [int(x) for x in np.median(np.array(n), 0) > MODELS[model]["theta"]]
+    if smoke:
+        CTX["oracle"] = oracle()
+        harness.OUT = WORK / "results_smoke"
+        async with Servers(model, C) as sv:
+            for m in AD: await execute(sv, model, m, 72, 0, "smokeA", clf, None, reqs)
+        return
+    rates = [40, 72] if quick else RATES
+    for m in STATIC + WIDE: await batch([m, m], [("sweep", "STATIC_RR", r, 100) for r in rates])
+    CTX["oracle"] = oracle()
+    B = {r: pick({m: load(model, "sweep", "STATIC_RR", [m, m], r, 100)["summary"] for m in STATIC + WIDE}) for r in rates}
+    print("best static M, wide range", B, flush=True); json.dump(B, open(OUT / model / "best_static_wide.json", "w"))
+    await batch(C, [(f"tune{int(t * 1000)}", m, 56, 100, t) for m in AD[:2] for t in TARGETS])
+    tg = {m: pick({t: load(model, f"tune{int(t * 1000)}", m, C, 56, 100)["summary"] for t in TARGETS}) for m in AD[:2]}
+    tg["TAILOR_ADAPT_OR"] = tg["TAILOR_ADAPT"]; CTX["target"] = tg
+    print("time-per-token targets", tg, flush=True); json.dump(tg, open(OUT / model / "adapt_target.json", "w"))
+    HI = [r for r in rates if r > 8]               # at 8 req/s nothing waits, so the limits never move
+    for rep in range(1 if quick else 3):
+        await batch(C, [("adapt", m, r, rep) for r in HI for m in AD + ["TAILOR"] + (["STATIC_RR"] if B[r] == CEIL else [])])
+        for M in sorted({B[r] for r in HI} - {CEIL}):
+            await batch([M, M], [("adapt", "STATIC_RR", r, rep) for r in HI if B[r] == M])
+        print(f"REP {rep} DONE", flush=True)
+
+if __name__ == "__main__":
+    asyncio.run(main(sys.argv[1], "smoke" in sys.argv[2:], "quick" in sys.argv[2:]))

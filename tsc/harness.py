@@ -77,6 +77,7 @@ class Run:
         self.stop = asyncio.Event(); self.all_arrived = asyncio.Event()
         self.pool = ThreadPoolExecutor(4)
         self.max_lag = 0.0
+        self.prog = [0] * len(reqs)              # stream chunks received so far, per request
         if preserve:
             from preserve import InstanceLoad
             self.pl = [InstanceLoad(), InstanceLoad()]
@@ -131,7 +132,7 @@ class Run:
                 if resp.status != 200: raise RuntimeError(f"{resp.status} {(await resp.text())[:200]}")
                 async for line in resp.content:
                     if not line.startswith(b"data: {"): continue
-                    n += 1; last = line
+                    n += 1; last = line; self.prog[i] = n
                     if n == 1:
                         r["ttft"] = self.now() - r["t_arr"]
                         if pl: pl.prefill -= q["n_in"]
