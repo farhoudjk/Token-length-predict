@@ -257,7 +257,7 @@ async def main(model, smoke, quick=False, long=False, fixq=False, night=False, f
         CTX["survival"]["OR2"] = np.stack([survival(q[~lab]), survival(q[lab])])
         NEW = ["TAILOR_ADAPT2", "TAILOR_ADAPT2_NC", "TAILOR_ADAPT3", "TAILOR_ADAPT3_OR2"]
         for rep in range(3):
-            for r in (72, 40):
+            for r in (72, 8, 40) if rep == 0 else (72, 40):     # 8 req/s: about the service capacity, hardly any backlog
                 await batch(C, [("long", m, r, rep) for m in NEW + (["TAILOR_ADAPT2_OR2"] if rep == 0 else []) + ["STATIC_RR"]])
                 CTX["fix"] = [240, 240]; await batch(C, [("longfix240", "TAILOR_FIXQ", r, rep)])
                 await batch([240, 240], [("long", m, r, rep) for m in ("SJF", "STATIC_RR")])
