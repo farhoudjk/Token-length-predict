@@ -1,8 +1,10 @@
 """Adaptive knees: TAILOR whose per-GPU admission limits move at run time.
 
-python adaptive.py MODEL [smoke|quick|long|fixq|night|fix2|first|contrib]     (resumable: finished runs are skipped)
+python adaptive.py MODEL [smoke|quick|long|fixq|night|fix2|first|contrib|md]     (resumable: finished runs are skipped)
 quick = rates 40 and 72, one repetition; the full study then reuses those runs
 fix2  = whole-answer forecast (TAILOR_ADAPT2*): 1000-request check, then 3000 requests against the fixed limits
+md    = multi-domain classifier (train_multidomain.py) in ADAPT2 and ADAPT3; its predictions are computed beforehand, so its
+        inference time is not part of the latency
 contrib = 3000 requests: which part gives what (limits, queue, forecast, class-first stealing); repetitions 1 and 2 for the
           methods that carry the comparison
 first = class-first stealing (TAILOR_ADAPT3*), 3000 requests at 72 req/s
@@ -26,6 +28,7 @@ TAILOR_ADAPT2*   same three variants, whole-answer forecast: the expected KV pea
 TAILOR_ADAPT3*   ADAPT2 with class-first stealing: a GPU with room takes the oldest waiting request of its own class
                  (GPU 0 SHORT, GPU 1 LONG) and steals the oldest of the other class only if its own has none waiting.
                  ADAPT2 takes the oldest waiting request whatever its class.
+TAILOR_ADAPT2_RND  ADAPT2 with labels taken from other prompts: same LONG share, no information. Placebo for the classifier.
 TAILOR_FIXQ      no classes, same shared queue, but the limits never move: separates the queue from the adaptation
 TAILOR_ADAPT_OR  same, reference classes: outcome of separate rep-100 generations of the same prompt. Not deployable, and not
                  perfect: length varies between generations, so the label is wrong for part of the requests.
@@ -86,6 +89,10 @@ class ARun(Run):
     async def handle(self, i):
         if self.base in ("TAILOR_ADAPT_NC", "TAILOR_FIXQ"):
             self.rec[i]["p_long"] = 0.; return await self.tailor(i, i % 2)
+        if self.base == "TAILOR_ADAPT_RND":         # placebo: the classifier's answer for some other prompt
+            p = self.clf.predict(self.reqs[CTX["perm"][i]]["prompt"]); self.rec[i]["p_long"] = p; return await self.tailor(i, int(p > .5))
+        if self.base == "TAILOR_ADAPT_MD":
+            p = CTX["md"][i % 1000]; self.rec[i]["p_long"] = p; return await self.tailor(i, int(p > .5))
         if self.base == "TAILOR_ADAPT_OR":
             c = CTX["oracle"][i]; self.rec[i]["p_long"] = float(c); return await self.tailor(i, c)
         await super().handle(i)
@@ -207,7 +214,7 @@ async def lengths(model, clf):
     return {"TAILOR_ADAPT": (T(L[~pl]), T(L[pl])), "TAILOR_ADAPT_NC": (T(L), T(L)), "TAILOR_ADAPT_OR": (T(L[~tl]), T(L[tl]))}
 
 
-async def main(model, smoke, quick=False, long=False, fixq=False, night=False, fix2=False, first=False, contrib=False):
+async def main(model, smoke, quick=False, long=False, fixq=False, night=False, fix2=False, first=False, contrib=False, md=False):
     clf = Classifier(MODELS[model]["clf"]); reqs = load_prompts(model, "eval"); prof = await profile(model)
     CTX["start"] = [prof["M_short"], prof["M_long"]]; CTX["tables"] = await lengths(model, clf)
     AD = ["TAILOR_ADAPT", "TAILOR_ADAPT_NC", "TAILOR_ADAPT_OR"]; CTX["target"] = dict.fromkeys(AD, 0.15)
@@ -248,6 +255,13 @@ async def main(model, smoke, quick=False, long=False, fixq=False, night=False, f
             for M in FIX[:-1]: await batch([M, M], [("adapt", "STATIC_RR", r, rep) for r in R2])
             print(f"NIGHT REP {rep} DONE", flush=True)
         return
+    if md:
+        M = json.load(open(ROOT / "deploy" / f"multi_{model}" / "eval_pred.json")); CTX["md"] = M["p_eval"]
+        L = np.array(json.load(open(OUT / model / "profile_lens.json"))); q = np.array(M["p_profile"]) > .5; B = "TAILOR_ADAPT_MD"
+        CTX["survival"][B] = np.stack([survival(L[~q]), survival(L[q])]); CTX["tables"][B] = (remaining_table(L[~q]), remaining_table(L[q]))
+        CTX["target"][B] = 0.20; reqs = reqs * 3
+        for r in (72, 40): await batch(C, [("long", m, r, 0) for m in ("TAILOR_ADAPT3_MD", "TAILOR_ADAPT2_MD")])
+        print("MD DONE", flush=True); return
     if contrib:
         from glob import glob
         CTX["target"] = dict.fromkeys(AD, 0.20); reqs = reqs * 3
@@ -255,10 +269,12 @@ async def main(model, smoke, quick=False, long=False, fixq=False, night=False, f
         CTX["oracle"] = [int(x) for x in np.median(np.array(n), 0) > MODELS[model]["theta"]] * 3
         q = np.array([x["n_out"] for x in load(model, "long", "TAILOR_ADAPT_NC", C, 72, 0)["requests"]]); lab = np.array(CTX["oracle"]) > 0
         CTX["survival"]["OR2"] = np.stack([survival(q[~lab]), survival(q[lab])])
+        B = "TAILOR_ADAPT_RND"; CTX["perm"] = np.random.default_rng(11).permutation(len(reqs)); CTX["target"][B] = 0.20
+        CTX["survival"][B] = CTX["survival"]["TAILOR_ADAPT"]; CTX["tables"][B] = CTX["tables"]["TAILOR_ADAPT"]
         NEW = ["TAILOR_ADAPT2", "TAILOR_ADAPT2_NC", "TAILOR_ADAPT3", "TAILOR_ADAPT3_OR2"]
         for rep in range(3):
             for r in (72, 8, 40) if rep == 0 else (72, 40):     # 8 req/s: about the service capacity, hardly any backlog
-                await batch(C, [("long", m, r, rep) for m in NEW + (["TAILOR_ADAPT2_OR2"] if rep == 0 else []) + ["STATIC_RR"]])
+                await batch(C, [("long", m, r, rep) for m in NEW + (["TAILOR_ADAPT2_OR2", "TAILOR_ADAPT2_RND"] if rep == 0 else []) + ["STATIC_RR"]])
                 CTX["fix"] = [240, 240]; await batch(C, [("longfix240", "TAILOR_FIXQ", r, rep)])
                 await batch([240, 240], [("long", m, r, rep) for m in ("SJF", "STATIC_RR")])
                 await batch([180, 180], [("long", "STATIC_RR", r, rep)])
@@ -322,4 +338,4 @@ async def main(model, smoke, quick=False, long=False, fixq=False, night=False, f
         print(f"REP {rep} DONE", flush=True)
 
 if __name__ == "__main__":
-    asyncio.run(main(sys.argv[1], "smoke" in sys.argv[2:], "quick" in sys.argv[2:], "long" in sys.argv[2:], "fixq" in sys.argv[2:], "night" in sys.argv[2:], "fix2" in sys.argv[2:], "first" in sys.argv[2:], "contrib" in sys.argv[2:]))
+    asyncio.run(main(sys.argv[1], "smoke" in sys.argv[2:], "quick" in sys.argv[2:], "long" in sys.argv[2:], "fixq" in sys.argv[2:], "night" in sys.argv[2:], "fix2" in sys.argv[2:], "first" in sys.argv[2:], "contrib" in sys.argv[2:], "md" in sys.argv[2:]))
