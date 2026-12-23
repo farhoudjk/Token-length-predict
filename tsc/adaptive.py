@@ -1,8 +1,9 @@
 """Adaptive knees: TAILOR whose per-GPU admission limits move at run time.
 
-python adaptive.py MODEL [smoke|quick|long|fixq|night|fix2|first|contrib|md]     (resumable: finished runs are skipped)
+python adaptive.py MODEL [smoke|quick|long|fixq|night|fix2|first|contrib|md|live]     (resumable: finished runs are skipped)
 quick = rates 40 and 72, one repetition; the full study then reuses those runs
 fix2  = whole-answer forecast (TAILOR_ADAPT2*): 1000-request check, then 3000 requests against the fixed limits
+live  = class-first with the live classifier at 72 and 40 req/s, 3000 requests; its inference time is part of the latency
 md    = multi-domain classifier (train_multidomain.py) in ADAPT2 and ADAPT3; its predictions are computed beforehand, so its
         inference time is not part of the latency
 contrib = 3000 requests: which part gives what (limits, queue, forecast, class-first stealing); repetitions 1 and 2 for the
@@ -29,6 +30,10 @@ TAILOR_ADAPT3*   ADAPT2 with class-first stealing: a GPU with room takes the old
                  (GPU 0 SHORT, GPU 1 LONG) and steals the oldest of the other class only if its own has none waiting.
                  ADAPT2 takes the oldest waiting request whatever its class.
 TAILOR_ADAPT2_RND  ADAPT2 with labels taken from other prompts: same LONG share, no information. Placebo for the classifier.
+TAILOR_ADAPT3_LV ADAPT3 whose classifier keeps learning (live.py): started on the multi-domain set, refitted on requests whose
+                 class is known (finished, or already past theta), waiting requests are then classified again. Classes only
+                 decide the order; the forecast uses one length distribution. Two models, each prompt is judged by the one
+                 that never learned from that prompt (the 3000 requests repeat 1000 prompts).
 TAILOR_FIXQ      no classes, same shared queue, but the limits never move: separates the queue from the adaptation
 TAILOR_ADAPT_OR  same, reference classes: outcome of separate rep-100 generations of the same prompt. Not deployable, and not
                  perfect: length varies between generations, so the label is wrong for part of the requests.
@@ -40,6 +45,7 @@ import harness
 from harness import *
 from campaign import RATES, STATIC, burst, profile
 from preserve import Predictor
+from live import Live, features, fit, KEEP
 
 CEIL, FLOOR, PERIOD, STEP, CUT, COOLDOWN, HORIZON = 640, 64, 0.5, 16, 0.8, 5.0, 10.0
 WIDE = [400, 500, 640]
@@ -70,6 +76,7 @@ class ARun(Run):
         self.fixed = self.method == "TAILOR_FIXQ"; self.first = "ADAPT3" in self.method
         self.whole = self.first or "ADAPT2" in self.method
         self.base = self.method.replace("ADAPT2", "ADAPT").replace("ADAPT3", "ADAPT").replace("_OR2", "_OR")
+        if self.base == "TAILOR_ADAPT_LV": self.Z = {}; self.lm = [CTX["live"].start] * 2; self.learned = []
         if self.first: self.queue = ClassLine(lambda i: int(self.rec[i]["p_long"] > .5))
         self.adapt = self.fixed or self.method.startswith("TAILOR_ADAPT"); self.trace = []; self.last = [None, None]
         if self.adapt:
@@ -89,6 +96,10 @@ class ARun(Run):
     async def handle(self, i):
         if self.base in ("TAILOR_ADAPT_NC", "TAILOR_FIXQ"):
             self.rec[i]["p_long"] = 0.; return await self.tailor(i, i % 2)
+        if self.base == "TAILOR_ADAPT_LV":
+            self.Z[i] = await asyncio.get_running_loop().run_in_executor(CTX["live"].emb, features, self.reqs[i]["prompt"])
+            self.rec[i]["t_clf"] = self.now() - self.rec[i]["t_arr"]; p = self.rec[i]["p_first"] = self.judge(i)
+            self.rec[i]["p_long"] = p; return await self.tailor(i, int(p > .5))
         if self.base == "TAILOR_ADAPT_RND":         # placebo: the classifier's answer for some other prompt
             p = self.clf.predict(self.reqs[CTX["perm"][i]]["prompt"]); self.rec[i]["p_long"] = p; return await self.tailor(i, int(p > .5))
         if self.base == "TAILOR_ADAPT_MD":
@@ -144,9 +155,38 @@ class ARun(Run):
         if not self.adapt: return await super().drain_guarded()
         if self.fixed: return await super().drain_guarded()
         c = asyncio.create_task(self.control())
+        lv = asyncio.create_task(self.learn()) if self.base == "TAILOR_ADAPT_LV" else None
         await (self.drain_class_first() if self.first else super().drain_guarded())
+        if lv:
+            if lv.done(): lv.result()
+            lv.cancel()
         if c.done(): c.result()                    # surface a controller crash: the run is then not saved
         c.cancel()
+
+    def judge(self, i):
+        w, b = self.lm[i % 1000 % 2]; return float(1 / (1 + np.exp(-(self.Z[i] @ w + b))))
+
+    async def learn(self):
+        """refit on what is known so far, then classify everybody who still waits again"""
+        loop = asyncio.get_running_loop(); th = MODELS[CTX["model"]]["theta"]; known = {}; used = 0
+        while True:
+            await asyncio.sleep(0.5)
+            for i in list(self.Z):
+                if i not in known:
+                    n = self.rec[i].get("n_out")
+                    if n is not None: known[i] = int(n > th)
+                    elif self.prog[i] > th: known[i] = 1
+            if len(known) < used + 20: continue
+            used = len(known); t = self.now(); jobs = []
+            for f in (0, 1):                       # model f judges prompts of fold f and learns from the other fold only
+                I = [i for i in known if i % 1000 % 2 != f][-KEEP:]
+                jobs.append(loop.run_in_executor(CTX["live"].fits, fit, np.stack([self.Z[i] for i in I]) if I else np.zeros((0, 774)),
+                                                 np.array([known[i] for i in I], int)))
+            self.lm = list(await asyncio.gather(*jobs)); W = sorted([*self.queue.q[0], *self.queue.q[1]]); ch = 0
+            for i in W:
+                p = self.judge(i); ch += (p > .5) != (self.rec[i]["p_long"] > .5); self.rec[i]["p_long"] = p
+            self.queue.q = (deque(i for i in W if self.rec[i]["p_long"] <= .5), deque(i for i in W if self.rec[i]["p_long"] > .5))
+            self.learned.append([round(t, 1), used, sum(known.values()), len(W), ch, round(self.now() - t, 2)])
 
     async def drain_class_first(self):
         """drain_guarded with one difference: which waiting request the chosen GPU takes"""
@@ -165,6 +205,7 @@ class ARun(Run):
         if self.adapt:
             d["trace"] = self.trace
             if self.first: d["stolen"] = self.n_steal
+            if self.base == "TAILOR_ADAPT_LV": d["learned"] = self.learned
             d["ctl"] = dict(start=CTX["fix"] if self.fixed else CTX["start"], target=CTX["target"].get(self.base), ceil=CEIL, step=STEP, cut=CUT,
                             period=PERIOD, cooldown=COOLDOWN, horizon=HORIZON)
         return d
@@ -214,7 +255,7 @@ async def lengths(model, clf):
     return {"TAILOR_ADAPT": (T(L[~pl]), T(L[pl])), "TAILOR_ADAPT_NC": (T(L), T(L)), "TAILOR_ADAPT_OR": (T(L[~tl]), T(L[tl]))}
 
 
-async def main(model, smoke, quick=False, long=False, fixq=False, night=False, fix2=False, first=False, contrib=False, md=False):
+async def main(model, smoke, quick=False, long=False, fixq=False, night=False, fix2=False, first=False, contrib=False, md=False, live=False):
     clf = Classifier(MODELS[model]["clf"]); reqs = load_prompts(model, "eval"); prof = await profile(model)
     CTX["start"] = [prof["M_short"], prof["M_long"]]; CTX["tables"] = await lengths(model, clf)
     AD = ["TAILOR_ADAPT", "TAILOR_ADAPT_NC", "TAILOR_ADAPT_OR"]; CTX["target"] = dict.fromkeys(AD, 0.15)
@@ -255,6 +296,11 @@ async def main(model, smoke, quick=False, long=False, fixq=False, night=False, f
             for M in FIX[:-1]: await batch([M, M], [("adapt", "STATIC_RR", r, rep) for r in R2])
             print(f"NIGHT REP {rep} DONE", flush=True)
         return
+    if live:
+        B = "TAILOR_ADAPT_LV"; CTX.update(live=Live(), model=model); CTX["target"][B] = 0.20; reqs = reqs * 3
+        for k in ("survival", "tables"): CTX[k][B] = CTX[k]["TAILOR_ADAPT_NC"]
+        for r in (72, 40): await batch(C, [("long", "TAILOR_ADAPT3_LV", r, 0)])
+        print("LIVE DONE", flush=True); return
     if md:
         M = json.load(open(ROOT / "deploy" / f"multi_{model}" / "eval_pred.json")); CTX["md"] = M["p_eval"]
         L = np.array(json.load(open(OUT / model / "profile_lens.json"))); q = np.array(M["p_profile"]) > .5; B = "TAILOR_ADAPT_MD"
@@ -338,4 +384,4 @@ async def main(model, smoke, quick=False, long=False, fixq=False, night=False, f
         print(f"REP {rep} DONE", flush=True)
 
 if __name__ == "__main__":
-    asyncio.run(main(sys.argv[1], "smoke" in sys.argv[2:], "quick" in sys.argv[2:], "long" in sys.argv[2:], "fixq" in sys.argv[2:], "night" in sys.argv[2:], "fix2" in sys.argv[2:], "first" in sys.argv[2:], "contrib" in sys.argv[2:], "md" in sys.argv[2:]))
+    asyncio.run(main(sys.argv[1], "smoke" in sys.argv[2:], "quick" in sys.argv[2:], "long" in sys.argv[2:], "fixq" in sys.argv[2:], "night" in sys.argv[2:], "fix2" in sys.argv[2:], "first" in sys.argv[2:], "contrib" in sys.argv[2:], "md" in sys.argv[2:], "live" in sys.argv[2:]))
