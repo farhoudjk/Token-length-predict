@@ -1,0 +1,3 @@
+# Install in a SEPARATE environment (or use NVIDIA's container): TensorRT-LLM pins
+# its own torch. Needs an Ampere or newer GPU (A100, ...). V100 is not supported.
+tensorrt-llm

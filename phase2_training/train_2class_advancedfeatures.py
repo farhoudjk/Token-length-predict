@@ -158,13 +158,13 @@ def main():
           f"SHORT={int((df['output_tokens'] <= args.threshold).sum())}  "
           f"LONG={int((df['output_tokens'] > args.threshold).sum())}")
 
-    # Features + labels
-    X, vec = extract_v13_features(df)
+    # Split first, so the TF-IDF vocabulary is learned from the training set only
     y = (df["output_tokens"] > args.threshold).astype(int)
-
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, stratify=y, random_state=RANDOM_STATE,
+    df_train, df_test, y_train, y_test = train_test_split(
+        df, y, test_size=0.2, stratify=y, random_state=RANDOM_STATE,
     )
+    X_train, vec = extract_v13_features(df_train)
+    X_test, _ = extract_v13_features(df_test, vec)
 
     os.makedirs(args.deploy_dir, exist_ok=True)
     joblib.dump(vec, f"{args.deploy_dir}/v13_vectorizer.pkl")
@@ -191,7 +191,7 @@ def main():
     print(f"{'Model':<15} | {'Accuracy':<10} | {'F1 (macro)':<12}")
     print("─" * 42)
 
-    feat_names = X.columns.tolist()
+    feat_names = X_train.columns.tolist()
     for name, clf in clfs.items():
         clf.fit(X_train, y_train)
         y_pred = clf.predict(X_test)

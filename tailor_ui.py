@@ -52,11 +52,11 @@ MODELS = {
     },
     "2": {
         "name":    "Llama-2-13B",
-        "hf_id":   "meta-llama/Llama-2-13b-chat-hf",
-        "quant":   None,
+        "hf_id":   "TheBloke/Llama-2-13B-chat-AWQ",
+        "quant":   "awq",
         "thresh":  200,
         "dataset": "llama2-13b-dolly",
-        "gated":   True,
+        "gated":   False,
     },
     "3": {
         "name":    "Mistral-7B-v0.1",
@@ -346,10 +346,10 @@ def phase2b():
 
 def phase3():
     header()
-    section("Phase 3 · Evaluation  (rq3_eval_final.py)")
+    section("Phase 3 · Evaluation  (rq4_evaluation.py)")
 
     console.print("  Runs the full rate sweep evaluation across all methods.\n"
-                  "  Output: [bold]rq3_results_sweep.csv[/bold]\n")
+                  "  Output: [bold]results/rq4/[/bold]\n")
 
     model = pick_model()[0]
     hf_env = maybe_ask_hf_token([model])
@@ -358,8 +358,8 @@ def phase3():
     console.print("  [bold cyan]Run mode:[/bold cyan]")
     console.print("  [bold yellow]sweep[/bold yellow]  Runs the model at multiple arrival rates (e.g. 8 → 72 req/s in steps of 16).")
     console.print("         Each rate is a separate ~90s experiment. All routing methods")
-    console.print("         (TAILOR, round-robin, single-queue) are compared at every rate.")
-    console.print("         Output: [bold]rq3_results_sweep.csv[/bold] — use this for the final paper results.\n")
+    console.print("         (static, TAILOR, PreServe, TensorRT-LLM) are compared at every rate.")
+    console.print("         Output: [bold]results/rq4/<model>/summary.csv[/bold] — use this for the final paper results.\n")
     console.print("  [bold yellow]single[/bold yellow] Runs just one arrival rate. Much faster (~90s total).")
     console.print("         Useful for a quick sanity check or debugging a specific load point.\n")
 
@@ -380,12 +380,12 @@ def phase3():
         r_end   = Prompt.ask("  Rate end   (req/s)", default="72")
         cmd += ["--rate-start", r_start, "--rate-step", r_step, "--rate-end", r_end]
 
-    if Confirm.ask("  Enable KV debug logging?", default=False):
-        cmd.append("--debug-kv")
+    if model["hf_id"].find("Mistral-7B") < 0:
+        cfg = Prompt.ask("  Profile JSON of this model (from Phase 2b)")
+        cmd += ["--instance-cfg", cfg]
 
-    est = "~90s per rate point × number of steps" if mode == "sweep" else "~90s"
-    console.print(f"\n  [yellow]⚠  Estimated runtime: {est}[/yellow]")
-    console.print(f"  [dim]Instance configs read from instance_configs.json[/dim]\n")
+    console.print("\n  [yellow]Runs every method with 5 seeds; expect many hours.[/yellow]")
+    console.print("  [dim]Results: results/rq4/<model>/runs.csv and summary.csv[/dim]\n")
 
     if Confirm.ask("  Start evaluation?", default=True):
         run_cmd(cmd, "Phase 3 evaluation", hf_env)
@@ -398,28 +398,19 @@ def phase3():
 def sensitivity():
     header()
     section("Sensitivity Analysis  (sensitivity_analysis.py)")
-
-    console.print("  Sweeps routing parameters and produces sensitivity tables.\n"
-                  "  Output: [bold]sensitivity_results.csv[/bold], "
-                  "[bold]sensitivity_summary.csv[/bold]\n")
-
+    console.print("  Sweeps routing parameters. Output: [bold]results/sensitivity/[/bold]\n")
     model = pick_model()[0]
     hf_env = maybe_ask_hf_token([model])
-
-    param = Prompt.ask(
-        "  Parameter to sweep",
-        choices=["delta_kv", "sm_idle_thresh", "max_steal", "class_bonus",
-                 "token_threshold", "all"],
-        default="all",
-    )
+    param = Prompt.ask("  Parameter to sweep",
+                       choices=["delta_kv", "sm_idle", "max_steal", "class_bonus", "all"],
+                       default="all")
     rate = Prompt.ask("  Rate (req/s)", default="56.0")
-    reps = Prompt.ask("  Repetitions per grid point", default="1")
-
     cmd = [sys.executable, "phase3_evaluation/sensitivity_analysis.py",
-           "--model", model["hf_id"], "--rate", rate, "--reps", reps]
+           "--model", model["hf_id"], "--rate", rate]
     if param != "all":
         cmd += ["--param", param]
-
+    if "Mistral-7B" not in model["hf_id"]:
+        cmd += ["--instance-cfg", Prompt.ask("  Profile JSON of this model (from Phase 2b)")]
     run_cmd(cmd, "Sensitivity analysis", hf_env)
 
 
