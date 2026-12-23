@@ -1,0 +1,125 @@
+"""Bullet (ASPLOS'26) as a baseline: one Bullet server per GPU, requests spread round-robin.
+
+  python bullet.py mistral7b smoke      GPU-partition self-test, then 100 requests at 8 req/s on Bullet
+  python bullet.py mistral7b run        3000 requests at 72 and 40 req/s on Bullet and on plain SGLang
+
+BULLET_RR  github.com/zejia-lin/BulletServe @ c4aa493 with the command line of its README
+           (--enable-bullet-engine: prefill and decode run concurrently in two processes that share the GPU through MPS).
+           The released code has no file for --predictor-param-file, the per-GPU performance model that
+           --enable-bullet-full (dynamic SM partitioning) calls, so SM partitioning is NOT active here.
+SGLANG_RR  the same code base and options without Bullet: separates Bullet's effect from the engine (all other
+           methods run on vLLM).
+Local changes (tsc/ops/bullet.patch): RTX A6000 = 42 TPCs; stream-mask offset for CUDA 13.0-13.2 drivers.
+SGLang ignores per-request seeds, so answer lengths differ slightly from the vLLM runs. Limits on running requests are
+Bullet's / SGLang's own. Preemptions are SGLang's "retracted" requests, read from the server logs.
+"""
+import asyncio, os, re, subprocess, sys, time
+import aiohttp, numpy as np, orjson
+import harness
+from harness import Servers, Run, execute, PORTS, LOGS, OUT
+from common import *
+
+SRC = WORK / "ext" / "bullet"; PY = WORK / "ext" / "bullet-venv" / "bin" / "python"
+MPS = SRC / "log" / "mps"
+MENV = dict(CUDA_MPS_PIPE_DIRECTORY=str(MPS / "nvidia-mps"), CUDA_MPS_LOG_DIRECTORY=str(MPS / "nvidia-log"))
+MEM = os.environ.get("BULLET_MEM", "0.85")
+
+
+def mps(on):
+    if on:
+        for d in MENV.values(): os.makedirs(d, exist_ok=True)
+        subprocess.run(["nvidia-cuda-mps-control", "-d"], env=dict(os.environ, **MENV), check=True)
+    else:
+        subprocess.run(["nvidia-cuda-mps-control"], input=b"quit\n", env=dict(os.environ, **MENV), timeout=60)
+
+
+class SGServers(Servers):
+    def __init__(self, model, bullet):
+        super().__init__(model, [0, 0]); self.bullet = bullet; self.logs = []
+
+    async def __aenter__(self):
+        if self.bullet: mps(True)
+        for g in (0, 1):
+            env = {k: v for k, v in os.environ.items() if not k.startswith("CUDA_MPS")}
+            env.update(CUDA_VISIBLE_DEVICES=str(g), **(MENV if self.bullet else {}))
+            lp = LOGS / f"server_{self.model}_{'bullet' if self.bullet else 'sglang'}_gpu{g}.log"; self.logs.append(lp)
+            cmd = [str(PY), "-m", "sglang.launch_server", "--model-path", MODELS[self.model]["id"], "--served-model-name", "m",
+                   "--host", "127.0.0.1", "--port", str(PORTS[g]), "--dtype", "float16", "--context-length", str(MAX_MODEL_LEN),
+                   "--mem-fraction-static", MEM, "--disable-radix-cache", "--enable-metrics", "--log-level-http", "warning"]
+            if self.bullet: cmd += ["--enable-bullet-engine", "--mps-pipe-dir", MENV["CUDA_MPS_PIPE_DIRECTORY"]]
+            f = open(lp, "w")
+            self.procs.append(subprocess.Popen(cmd, env=env, stdout=f, stderr=f, start_new_session=True, cwd=str(LOGS)))
+            await asyncio.sleep(3)                  # they pick free ports one after the other
+        t0 = time.time()
+        while not all("fired up" in lp.read_text(errors="replace") for lp in self.logs):
+            if any(p.poll() is not None for p in self.procs) or time.time() - t0 > 240:
+                await self.__aexit__(); raise RuntimeError("server failed, see " + str(self.logs[0]))
+            await asyncio.sleep(1)
+        await asyncio.sleep(3)
+        print(f"[servers] {self.model} {'Bullet' if self.bullet else 'SGLang'} ready in {time.time()-t0:.0f}s", flush=True)
+        return self
+
+    async def __aexit__(self, *a):
+        await super().__aexit__()
+        if self.bullet: mps(False)
+
+    def retracted(self, g):
+        return float(sum(map(int, re.findall(r"#retracted_reqs: (\d+)", self.logs[g].read_text(errors="replace")))))
+
+
+class SGRun(Run):
+    async def handle(self, i): await self.send(i, i % 2)
+
+    async def kv_size(self):
+        async with self.http.get(f"http://127.0.0.1:{PORTS[0]}/get_server_info") as r: d = await r.json(content_type=None)
+        k = d.get("max_total_num_tokens") or max(s.get("memory_usage", {}).get("token_capacity", 0) for s in d["internal_states"])
+        return int(k)
+
+    async def metrics(self, g):
+        async with self.http.get(f"http://127.0.0.1:{PORTS[g]}/metrics") as r: txt = await r.text()
+        d = dict(kv_cache_usage_perc=0., num_requests_running=0., num_requests_waiting=0.)   # absent until the first request
+        for l in txt.splitlines():
+            for a, b in (("token_usage", "kv_cache_usage_perc"), ("num_running_reqs", "num_requests_running"),
+                         ("num_queue_reqs", "num_requests_waiting")):
+                if l.startswith(f"sglang:{a}{{"): d[b] = max(d[b], float(l.rsplit(" ", 1)[1]))
+        d["num_preemptions_total"] = self.sv.retracted(g) if self.stop.is_set() or not hasattr(self, "t0") else 0.
+        # gauges are refreshed only while the engine works, so they stay at the last value when it is idle
+        if not hasattr(self, "t0"): d["num_requests_running"] = 0.
+        return d
+
+
+def selftest():
+    """Does the GPU partition library really confine a kernel to the requested part of this GPU, on this driver?"""
+    for g in "01":
+        p = subprocess.run([str(SRC / "csrc/build/test/libsmctrl_test_stream_mask")], capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, CUDA_VISIBLE_DEVICES=g))
+        print(f"partition self-test gpu{g}: exit {p.returncode} | {(p.stdout + p.stderr).strip()[-300:]}", flush=True)
+
+
+async def main(model, what):
+    if what == "smoke":
+        harness.OUT = WORK / "results_smoke"; selftest(); reqs = load_prompts(model, "eval")[:100]
+        async with SGServers(model, True) as sv:
+            async with aiohttp.ClientSession() as h, h.post(f"http://127.0.0.1:{PORTS[0]}/v1/completions", json=dict(
+                    model="m", prompt=reqs[0]["prompt"], max_tokens=60, temperature=0)) as q:
+                print("sample answer:", repr((await q.json())["choices"][0]["text"][:200]), flush=True)
+            tag = f"smokebullet{int(time.time())}"
+            s = await execute(sv, model, "BULLET_RR", 8, 0, tag, None, None, reqs, run=SGRun)
+        d = orjson.loads((harness.OUT / model / f"{tag}__BULLET_RR__M0-0__r8__s0.json").read_bytes())
+        v = orjson.loads((OUT / model / "long__STATIC_RR__M640-640__r8__s0.json").read_bytes())["requests"]
+        a, b = d["requests"], v[:100]
+        if not s["err"]:
+            print("same prompt tokens as on vLLM:", sum(x["n_in"] == y["n_in"] for x, y in zip(a, b)), "of 100; mean answer tokens",
+                  np.mean([x["n_out"] for x in a]), "vLLM", np.mean([y["n_out"] for y in b]), "KV tokens", d["kv_tokens"], flush=True)
+        print("BULLET SMOKE", "OK" if s["err"] == 0 else "ERRORS", flush=True)
+        if s["err"]: sys.exit(1)
+        return
+    reqs = load_prompts(model, "eval") * 3
+    for bullet, name in ((True, "BULLET_RR"), (False, "SGLANG_RR")):
+        todo = [r for r in (72, 40) if not (OUT / model / f"long__{name}__M0-0__r{r}__s0.json").exists()]
+        if todo:
+            async with SGServers(model, bullet) as sv:
+                for r in todo: await execute(sv, model, name, r, 0, "long", None, None, reqs, run=SGRun)
+    print("BULLET DONE", flush=True)
+
+if __name__ == "__main__": asyncio.run(main(*sys.argv[1:3]))

@@ -105,6 +105,10 @@ class Run:
             if k not in d: raise RuntimeError(f"telemetry missing: {k}")       # never run blind
         return d
 
+    async def kv_size(self):
+        async with self.http.get(f"http://127.0.0.1:{PORTS[0]}/metrics") as r: t = await r.text()
+        return int(re.search(r'num_gpu_blocks="(\d+)"', t)[1]) * int(re.search(r'block_size="(\d+)"', t)[1])
+
     async def monitor(self):
         while not self.stop.is_set():
             t = self.now()
@@ -223,10 +227,7 @@ class Run:
                                          read_bufsize=2**18) as self.http:
             m0 = [await self.metrics(g) for g in (0, 1)]
             if any(d["num_requests_running"] for d in m0): raise RuntimeError("server not idle")
-            async with self.http.get(f"http://127.0.0.1:{PORTS[0]}/metrics") as r:
-                t = await r.text()
-            nb = re.search(r'num_gpu_blocks="(\d+)"', t); bs = re.search(r'block_size="(\d+)"', t)
-            self.kv_tokens = int(nb[1]) * int(bs[1])
+            self.kv_tokens = await self.kv_size()
             self.t0 = time.perf_counter()
             mon = asyncio.create_task(self.monitor())
             dr = asyncio.create_task(self.drain_paper() if self.paper else self.drain_guarded()) \
@@ -266,12 +267,12 @@ def summarize(d):
 def poisson(n, rate, seed): return np.cumsum(np.random.default_rng(seed).exponential(1 / rate, n))
 
 
-async def execute(sv, model, method, rate, rep, tag, clf, preserve, reqs, arrivals=None):
+async def execute(sv, model, method, rate, rep, tag, clf, preserve, reqs, arrivals=None, run=None):
     f = OUT / model / f"{tag}__{method}__M{sv.mseqs[0]}-{sv.mseqs[1]}__r{rate}__s{rep}.json"
     if f.exists(): return json.load(open(f))["summary"]
     f.parent.mkdir(exist_ok=True)
     arr = poisson(len(reqs), rate, 1000 + rep) if arrivals is None else arrivals
-    d = await Run(sv, reqs, arr, method, rep, clf, preserve).go()
+    d = await (run or Run)(sv, reqs, arr, method, rep, clf, preserve).go()
     s = summarize(d); d["summary"] = s
     d["config"] = dict(model=model, method=method, rate=rate, rep=rep, tag=tag, mseq=sv.mseqs, theta=THETA, delta_kv=DELTA_KV)
     if s["err"]: print("  !! errors:", next(r["err"] for r in d["requests"] if "err" in r), flush=True)

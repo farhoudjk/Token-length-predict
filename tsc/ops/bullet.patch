@@ -1,0 +1,51 @@
+diff --git a/csrc/src/libsmctrl_core.c b/csrc/src/libsmctrl_core.c
+index 0b6eac2..c76d8b0 100644
+--- a/csrc/src/libsmctrl_core.c
++++ b/csrc/src/libsmctrl_core.c
+@@ -201,6 +201,8 @@ int libsmctrl_set_next_mask(uint64_t mask) {
+ // 12.5 tested on 555.58.02
+ // 12.6 tested on 560.35.03
+ #define CU_12_7_MASK_OFF 0x4fc
++// CUDA 13.0-13.2: offset reported by github.com/m-santh/libsmctrl for 13.2; checked here with libsmctrl_test_stream_mask
++#define CU_13_0_MASK_OFF 0x604
+ // CUDA 12.7 and 12.8 use the same offset
+ // 12.7 tested on 565.77
+ // 12.8 tested on 570.124.06
+@@ -338,6 +340,11 @@ int libsmctrl_set_stream_mask_ext(void* stream, uint128_t mask) {
+ 	case 12080:
+ 		hw_mask_v2 = (void*)(stream_struct_base + CU_12_7_MASK_OFF);
+ 		break;
++	case 13000:
++	case 13010:
++	case 13020:
++		hw_mask_v2 = (void*)(stream_struct_base + CU_13_0_MASK_OFF);
++		break;
+ #elif __aarch64__
+ 	case 9000: {
+ 		// Jetson TX2 offset is slightly different on CUDA 9.0.
+diff --git a/python/sglang/srt/bullet_utils.py b/python/sglang/srt/bullet_utils.py
+index 9ac5708..f0d9d02 100644
+--- a/python/sglang/srt/bullet_utils.py
++++ b/python/sglang/srt/bullet_utils.py
+@@ -35,9 +35,9 @@ def get_gpu_type():
+         gpu_names = result.stdout.strip().split('\n')
+         for name in gpu_names:
+             lname = name.lower()
+-            match = re.search(r"nvidia [a-z]\d+", lname)
++            match = re.search(r"nvidia (?:rtx )?[a-z]\d+", lname)
+             if match:
+-                return match.group(0).split()[1]
++                return match.group(0).split()[-1]
+         return "unknown"
+     except Exception:
+         return "unknown"
+@@ -52,7 +52,8 @@ def get_num_tpcs():
+         "a100": 54,
+         "h100": 66,
+         "a800": 54,
+-        "h20": 39
++        "h20": 39,
++        "a6000": 42,   # RTX A6000: 84 SMs
+     }
+     return tpcs[gpu_type]
+ 
