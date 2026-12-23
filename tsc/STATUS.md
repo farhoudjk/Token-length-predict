@@ -36,12 +36,26 @@ Written 2026-12-23 (Toronto time), before the pod maintenance of 17:45-23:45 the
   75 % (Mistral-7B) of cases, so no prompt-only classifier can be near-perfect. The `_OR` labels match 68 % / 77 %.
 - The first `_OR` runs with the whole-answer forecast (ADAPT2_OR, ADAPT3_OR) have a forecast error: do not use. `_OR2` replaces them.
 - The slowest 5 % are all LONG, and most of their time is waiting. In a backlog, order can hardly change when they start.
-- Class-first stealing (ADAPT3) makes SHORT requests much faster, not the overall P95. Report P95 per class.
+- Sustained load, Mistral-7B, 3000 requests, repetition 0 (tables in RESULTS.md, tag `long`), 72 and 40 req/s:
+  - The new adaptive knees (ADAPT2_NC) beat every fixed limit, SJF, least-loaded and PreServe on TTFT P95, E2E P50 and E2E P95.
+    Only TTFT P50 of fixed 640 at 40 req/s is lower.
+  - Random labels (ADAPT2_RND) equal the released classifier: class knowledge does not help the choice of GPU.
+  - Class-first (ADAPT3) with the live-learning classifier (ADAPT3_LV, accuracy 66-69 % on requests that waited) against
+    class-first with random labels (ADAPT3_RND): TTFT P95 7-8 % lower, SHORT (actual length) TTFT P95 36-38 % lower,
+    E2E P50 equal, E2E P95 1-2 % higher. With the released classifier class-first gives SHORT nothing.
+- Classifier trained on 17 other datasets: 54.9 % on the unseen evaluation prompts, below the preset bar. Not served.
+- Bullet (`bullet.py`, `ops/BULLET_SETUP.md`): the public code lacks the performance model for dynamic SM partitioning (their
+  issue 2, open), so only the README mode runs. At 72 req/s it crashes with 16384- and 4096-token prompt batches. With 2048 tokens
+  and 80 % memory it runs until the KV cache fills, then it stalls: about 730 of 3000 requests never finished, about the number
+  it had retracted (732), and 41 % of the KV cache stayed occupied with nothing running. No Bullet result exists yet.
 
 ## Decision rule for the whole-answer forecast (set before the runs)
 It works if, with 3000 requests on DeepSeek at both 40 and 72 req/s, E2E P95 is below every fixed limit and TTFT P95 is at
 most 5 % worse than the best one. Then run the same on Mistral-7B; otherwise stop and look at why.
 
 ## Still to do
-- Three repetitions of the 3000-request runs. PreServe, SJF and least-loaded at the wider limits.
+- Three repetitions of the 3000-request runs (`adaptive.py mistral7b contrib`). PreServe, SJF and least-loaded at the wider limits.
+- Bullet with a limit on running requests low enough that nothing is retracted, or with the retraction defect repaired;
+  then `bullet.py mistral7b plain` (SGLang without Bullet) for comparison.
+- DeepSeek: fixed limits with 3000 requests (`adaptive.py dsl8 fix2`).
 - Not in this repository: prompt files (rebuild with `make_prompts.py`) and model weights.
