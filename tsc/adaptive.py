@@ -166,6 +166,10 @@ async def main(model, smoke, quick=False, long=False):
         async with Servers(model, C) as sv:
             for m in AD: await execute(sv, model, m, 72, 0, "smokeA", clf, None, reqs)
         return
+    if not quick:                                  # low fixed limits under sustained load, where adaptive settles
+        short_reqs, reqs = reqs, reqs * 3
+        for M in (240, 180): await batch([M, M], [("long", "STATIC_RR", r, 0) for r in (40, 72)])
+        reqs = short_reqs; print("LOW STATIC DONE", flush=True)
     rates = [40, 72] if quick else RATES
     if long:
         CTX["oracle"] = oracle() * 3; CTX["target"] = json.load(open(OUT / model / "adapt_target.json"))
@@ -187,7 +191,7 @@ async def main(model, smoke, quick=False, long=False):
         await batch(C, [("adapt", m, r, rep) for r in HI for m in AD + ["TAILOR", "STATIC_RR"]])
         # a deployed static limit cannot follow the load: every fixed value runs at every rate.
         # The per-rate best (B) is only an upper bound for static, not a deployable baseline.
-        for M in (500, 320): await batch([M, M], [("adapt", "STATIC_RR", r, rep) for r in HI])
+        for M in (500, 320, 240): await batch([M, M], [("adapt", "STATIC_RR", r, rep) for r in HI])
         print(f"REP {rep} DONE", flush=True)
 
 if __name__ == "__main__":
