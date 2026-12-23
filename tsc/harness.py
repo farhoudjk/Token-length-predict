@@ -66,6 +66,8 @@ class Servers:
 
 # ── one run ──────────────────────────────────────────────────────────────────
 class Run:
+    extra = dict(min_tokens=1)                   # no empty answers
+
     def __init__(self, servers, reqs, arrivals, method, rep, clf=None, preserve=None):
         self.sv, self.reqs, self.arr, self.method, self.rep = servers, reqs, arrivals, method, rep
         self.M = servers.mseqs
@@ -125,7 +127,7 @@ class Run:
         q, r = self.reqs[i], self.rec[i]
         r["gpu"] = g; r["t_send"] = self.now()
         self.active[g] += 1
-        body = dict(model="m", prompt=q["prompt"], max_tokens=MAX_OUT, min_tokens=1, temperature=0.7,
+        body = dict(model="m", prompt=q["prompt"], max_tokens=MAX_OUT, temperature=0.7, **self.extra,
                     seed=req_seed(i, self.rep), stream=True, stream_options={"include_usage": True}, priority=prio)
         pl = self.pl[g] if pred_len is not None else None
         n = 0; budget = pred_len or 0; last = b""

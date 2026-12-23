@@ -1,7 +1,7 @@
 """Bullet (ASPLOS'26) as a baseline: one Bullet server per GPU, requests spread round-robin.
 
   python bullet.py mistral7b smoke      GPU-partition self-test, then 100 requests at 8 req/s on Bullet
-  python bullet.py mistral7b run        3000 requests at 72 and 40 req/s on Bullet and on plain SGLang
+  python bullet.py mistral7b run        the same 100-request check, then 3000 requests at 72 and 40 req/s on Bullet and on plain SGLang
 
 BULLET_RR  github.com/zejia-lin/BulletServe @ c4aa493 with the command line of its README
            (--enable-bullet-engine: prefill and decode run concurrently in two processes that share the GPU through MPS).
@@ -33,7 +33,8 @@ def mps(on):
         time.sleep(3)                             # one left over by an interrupted run of this script (own pipe directory)
         subprocess.run(["nvidia-cuda-mps-control", "-d"], env=dict(os.environ, **MENV), check=True)
     else:
-        subprocess.run(["nvidia-cuda-mps-control"], input=b"quit\n", env=dict(os.environ, **MENV), timeout=60)
+        try: subprocess.run(["nvidia-cuda-mps-control"], input=b"quit\n", env=dict(os.environ, **MENV), timeout=30)
+        except subprocess.TimeoutExpired: print("MPS did not stop in time", flush=True)
 
 
 class SGServers(Servers):
@@ -73,6 +74,8 @@ class SGServers(Servers):
 
 
 class SGRun(Run):
+    extra = {}      # min_tokens >= 1 makes this SGLang version suppress the end token for good: every answer runs to max_tokens
+
     async def handle(self, i): await self.send(i, i % 2)
 
     async def kv_size(self):
@@ -93,6 +96,9 @@ class SGRun(Run):
         return d
 
 
+NAME = {True: "BULLET_RR", False: "SGLANG_RR"}
+
+
 def selftest():
     """Does the GPU partition library really confine a kernel to the requested part of this GPU, on this driver?"""
     for g in "01":
@@ -101,29 +107,37 @@ def selftest():
         print(f"partition self-test gpu{g}: exit {p.returncode} | {(p.stdout + p.stderr).strip()[-300:]}", flush=True)
 
 
+async def smoke(sv, model):
+    """100 requests at 8 req/s; answers must be about as long as on vLLM."""
+    out = harness.OUT; harness.OUT = WORK / "results_smoke"; reqs = load_prompts(model, "eval")[:100]
+    async with aiohttp.ClientSession() as h, h.post(f"http://127.0.0.1:{PORTS[0]}/v1/completions", json=dict(
+            model="m", prompt=reqs[0]["prompt"], max_tokens=60, temperature=0)) as q:
+        print("sample answer:", repr((await q.json())["choices"][0]["text"][:200]), flush=True)
+    tag = f"smokebullet{int(time.time())}"
+    s = await execute(sv, model, NAME[sv.bullet], 8, 0, tag, None, None, reqs, run=SGRun)
+    d = orjson.loads((harness.OUT / model / f"{tag}__{NAME[sv.bullet]}__M0-0__r8__s0.json").read_bytes())
+    v = orjson.loads((OUT / model / "long__STATIC_RR__M640-640__r8__s0.json").read_bytes())["requests"]
+    a, b = d["requests"], v[:100]
+    harness.OUT = out
+    if not s["err"]:
+        print("same prompt tokens as on vLLM:", sum(x["n_in"] == y["n_in"] for x, y in zip(a, b)), "of 100; mean answer tokens",
+              np.mean([x["n_out"] for x in a]), "vLLM", np.mean([y["n_out"] for y in b]), "KV tokens", d["kv_tokens"], flush=True)
+    ok = s["err"] == 0 and 0.7 < np.mean([x["n_out"] for x in a]) / np.mean([y["n_out"] for y in b]) < 1.4
+    print("BULLET SMOKE", "OK" if ok else "FAILED", flush=True)
+    if not ok: raise SystemExit(1)
+
+
 async def main(model, what):
+    selftest()
     if what == "smoke":
-        harness.OUT = WORK / "results_smoke"; selftest(); reqs = load_prompts(model, "eval")[:100]
-        async with SGServers(model, True) as sv:
-            async with aiohttp.ClientSession() as h, h.post(f"http://127.0.0.1:{PORTS[0]}/v1/completions", json=dict(
-                    model="m", prompt=reqs[0]["prompt"], max_tokens=60, temperature=0)) as q:
-                print("sample answer:", repr((await q.json())["choices"][0]["text"][:200]), flush=True)
-            tag = f"smokebullet{int(time.time())}"
-            s = await execute(sv, model, "BULLET_RR", 8, 0, tag, None, None, reqs, run=SGRun)
-        d = orjson.loads((harness.OUT / model / f"{tag}__BULLET_RR__M0-0__r8__s0.json").read_bytes())
-        v = orjson.loads((OUT / model / "long__STATIC_RR__M640-640__r8__s0.json").read_bytes())["requests"]
-        a, b = d["requests"], v[:100]
-        if not s["err"]:
-            print("same prompt tokens as on vLLM:", sum(x["n_in"] == y["n_in"] for x, y in zip(a, b)), "of 100; mean answer tokens",
-                  np.mean([x["n_out"] for x in a]), "vLLM", np.mean([y["n_out"] for y in b]), "KV tokens", d["kv_tokens"], flush=True)
-        print("BULLET SMOKE", "OK" if s["err"] == 0 else "ERRORS", flush=True)
-        if s["err"]: sys.exit(1)
+        async with SGServers(model, True) as sv: await smoke(sv, model)
         return
     reqs = load_prompts(model, "eval") * 3
     for bullet, name in ((True, "BULLET_RR"), (False, "SGLANG_RR")):
         todo = [r for r in (72, 40) if not (OUT / model / f"long__{name}__M0-0__r{r}__s0.json").exists()]
         if todo:
             async with SGServers(model, bullet) as sv:
+                await smoke(sv, model)
                 for r in todo: await execute(sv, model, name, r, 0, "long", None, None, reqs, run=SGRun)
     print("BULLET DONE", flush=True)
 

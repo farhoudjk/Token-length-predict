@@ -7,5 +7,5 @@ S=$(srv); kill -TERM -- -$OLD 2>/dev/null; sleep 2
 for p in $S; do kill -TERM -- -$p 2>/dev/null; done; sleep 25
 for p in $(srv); do kill -TERM -- -$p; sleep 12; done
 PY="venv/bin/python -u repo/tsc/bullet.py mistral7b"
-if $PY smoke; then $PY run || echo "BULLET FAILED"; else echo "BULLET SMOKE FAILED"; fi
+$PY run || echo "BULLET FAILED"
 exec ./run_contrib.sh
