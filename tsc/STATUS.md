@@ -32,6 +32,12 @@ Written 2026-12-23 (Toronto time), before the pod maintenance of 17:45-23:45 the
 - Whole-answer forecast (`TAILOR_ADAPT2*`), DeepSeek, 1000 requests at 72 req/s, 1 repetition: E2E P95 324-328 s against
   335 s for the best fixed limit, but TTFT P95 about 150 s against 3 s for fixed 640.
 
+- Output length varies between generations of the same prompt: a second seed gives the same class in 69 % (DeepSeek) and
+  75 % (Mistral-7B) of cases, so no prompt-only classifier can be near-perfect. The `_OR` labels match 68 % / 77 %.
+- The first `_OR` runs with the whole-answer forecast (ADAPT2_OR, ADAPT3_OR) have a forecast error: do not use. `_OR2` replaces them.
+- The slowest 5 % are all LONG, and most of their time is waiting. In a backlog, order can hardly change when they start.
+- Class-first stealing (ADAPT3) makes SHORT requests much faster, not the overall P95. Report P95 per class.
+
 ## Decision rule for the whole-answer forecast (set before the runs)
 It works if, with 3000 requests on DeepSeek at both 40 and 72 req/s, E2E P95 is below every fixed limit and TTFT P95 is at
 most 5 % worse than the best one. Then run the same on Mistral-7B; otherwise stop and look at why.

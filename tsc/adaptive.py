@@ -25,7 +25,10 @@ TAILOR_ADAPT3*   ADAPT2 with class-first stealing: a GPU with room takes the old
                  (GPU 0 SHORT, GPU 1 LONG) and steals the oldest of the other class only if its own has none waiting.
                  ADAPT2 takes the oldest waiting request whatever its class.
 TAILOR_FIXQ      no classes, same shared queue, but the limits never move: separates the queue from the adaptation
-TAILOR_ADAPT_OR  same, true classes: majority outcome of independent rep-100 generations. Upper bound, not deployable.
+TAILOR_ADAPT_OR  same, reference classes: outcome of separate rep-100 generations of the same prompt. Not deployable, and not
+                 perfect: length varies between generations, so the label is wrong for part of the requests.
+TAILOR_*_OR2     the same labels with a forecast that knows they can be wrong. The first _OR runs used the lengths of truly
+                 SHORT requests for the SHORT label, so a mislabelled request past that maximum counted as finished.
 """
 from collections import deque
 import harness
@@ -61,13 +64,13 @@ class ARun(Run):
         super().__init__(*a, **k)
         self.fixed = self.method == "TAILOR_FIXQ"; self.first = "ADAPT3" in self.method
         self.whole = self.first or "ADAPT2" in self.method
-        self.base = self.method.replace("ADAPT2", "ADAPT").replace("ADAPT3", "ADAPT")
+        self.base = self.method.replace("ADAPT2", "ADAPT").replace("ADAPT3", "ADAPT").replace("_OR2", "_OR")
         if self.first: self.queue = ClassLine(lambda i: int(self.rec[i]["p_long"] > .5))
         self.adapt = self.fixed or self.method.startswith("TAILOR_ADAPT"); self.trace = []; self.last = [None, None]
         if self.adapt:
             self.M = list(CTX["fix"] if self.fixed else CTX["start"]); self.on = [set(), set()]
             self.tab = CTX["tables"]["TAILOR_ADAPT_NC" if self.fixed else self.base]
-            if self.whole: self.surv = CTX["survival"][self.base]
+            if self.whole: self.surv = CTX["survival"]["OR2" if self.method.endswith("_OR2") else self.base]
 
     async def metrics(self, g):
         d = await super().metrics(g); self.last[g] = (time.perf_counter(), d); return d
@@ -248,6 +251,11 @@ async def main(model, smoke, quick=False, long=False, fixq=False, night=False, f
         from glob import glob
         n = [[q["n_out"] for q in json.load(open(f))["requests"]] for f in glob(str(OUT / model / "sweep__STATIC_RR__*__s100.json"))]
         CTX["oracle"] = [int(x) for x in np.median(np.array(n), 0) > MODELS[model]["theta"]] * 3
+        q = [x["n_out"] for x in load(model, "long", "TAILOR_ADAPT2_NC", C, 72, 0)["requests"]] if model == "dsl8" else None
+        if q:                                      # lengths of other generations, grouped by the (imperfect) label
+            q, lab = np.array(q), np.array(CTX["oracle"]) > 0
+            CTX["survival"]["OR2"] = np.stack([survival(q[~lab]), survival(q[lab])])
+            A2 = A2[:2] + ["TAILOR_ADAPT2_OR2", "TAILOR_ADAPT3_OR2"]
         if not first: await batch(C, [("adapt", m, 72, 0) for m in A2[:2]]); print("CHECK DONE", flush=True)
         reqs = reqs * 3
         if first:
