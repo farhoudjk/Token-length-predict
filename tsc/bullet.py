@@ -2,6 +2,8 @@
 
   python bullet.py mistral7b smoke      GPU-partition self-test, then 100 requests at 8 req/s on Bullet
   python bullet.py mistral7b run        the same 100-request check, then 3000 requests at 8, 40 and 72 req/s on Bullet
+  python bullet.py mistral7b cap        3000 requests at 40 and 72 req/s on Bullet, at most CAP (240) sent to each GPU at a time;
+                                        the others wait in arrival order in the client (their waiting time counts)
   python bullet.py mistral7b plain      the same on plain SGLang
 
 BULLET_RR  github.com/zejia-lin/BulletServe @ c4aa493 with the command line of its README
@@ -76,6 +78,7 @@ class SGServers(Servers):
         return float(sum(map(int, re.findall(r"#retracted_reqs: (\d+)", self.logs[g].read_text(errors="replace")))))
 
 
+CAP = 0                                       # most requests at a GPU, 0 = no limit
 STATE = {}                                    # finished requests of the current run
 
 
@@ -83,7 +86,10 @@ class SGRun(Run):
     extra = {}      # min_tokens >= 1 makes this SGLang version suppress the end token for good: every answer runs to max_tokens
 
     async def handle(self, i):
-        await self.send(i, i % 2)
+        if CAP:
+            self.rec[i]["gpu"] = i % 2          # fixed at arrival, only the sending waits
+            async with STATE.setdefault("sem", [asyncio.Semaphore(CAP), asyncio.Semaphore(CAP)])[i % 2]: await self.send(i, i % 2)
+        else: await self.send(i, i % 2)
         if "err" not in self.rec[i]: STATE["done"] = STATE.get("done", 0) + 1
 
     async def kv_size(self):
@@ -135,21 +141,41 @@ async def smoke(sv, model):
     if not ok: raise SystemExit(1)
 
 
+async def crashed(sv):
+    while not any(p.poll() is not None for p in sv.procs) and not any("hit an exception" in l.read_text(errors="replace") for l in sv.logs):
+        await asyncio.sleep(5)
+
+
+async def guarded(sv, coro):
+    """Run to the end, but give up at once when a server crashes, or after 14 minutes."""
+    a, b = asyncio.create_task(coro), asyncio.create_task(crashed(sv))
+    try:
+        done, _ = await asyncio.wait({a, b}, timeout=840, return_when=asyncio.FIRST_COMPLETED)
+        if a in done: return a.result()
+        raise RuntimeError("server crashed" if b in done else "stalled for 14 minutes")
+    finally:
+        a.cancel(); b.cancel(); await asyncio.gather(a, b, return_exceptions=True)
+
+
 async def main(model, what):
+    global CAP
     selftest()
     if what == "smoke":
         async with SGServers(model, True) as sv: await smoke(sv, model)
         return
     reqs = load_prompts(model, "eval") * 3
-    bullet = what == "run"; name = NAME[bullet]
-    for r in (8, 40, 72):                       # low load first; fresh servers per rate, so one failure does not spoil the next
+    bullet = what != "plain"; name = NAME[bullet]; rates = (8, 40, 72)
+    if what == "cap": cap = int(os.environ.get("CAP", 240)); name = f"BULLET_CAP{cap}"; rates = (40, 72)
+    if os.environ.get("RATES"): rates = tuple(map(int, os.environ["RATES"].split()))
+    for r in rates:                       # low load first; fresh servers per rate, so one failure does not spoil the next
         if (OUT / model / f"long__{name}__M0-0__r{r}__s0.json").exists(): continue
         try:
             async with SGServers(model, bullet) as sv:
-                await smoke(sv, model); STATE.clear()
-                await asyncio.wait_for(execute(sv, model, name, r, 0, "long", None, None, reqs, run=SGRun), 840)
+                CAP = 0; await smoke(sv, model); STATE.clear()
+                if what == "cap": CAP = cap
+                await guarded(sv, execute(sv, model, name, r, 0, "long", None, None, reqs, run=SGRun))
         except Exception as e:                  # lost requests never return: vLLM needs 6-8 minutes for the same traffic
-            print(f"{name} RATE {r} FAILED: {type(e).__name__}; finished {STATE.get('done', 0)} of {len(reqs)}", flush=True)
+            print(f"{name} RATE {r} FAILED: {type(e).__name__} {e}; finished {STATE.get('done', 0)} of {len(reqs)}", flush=True)
     print("BULLET DONE", flush=True)
 
 if __name__ == "__main__": asyncio.run(main(*sys.argv[1:3]))
