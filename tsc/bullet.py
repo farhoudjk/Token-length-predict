@@ -4,6 +4,7 @@
   python bullet.py mistral7b run        the same 100-request check, then 3000 requests at 8, 40 and 72 req/s on Bullet
   python bullet.py mistral7b cap        3000 requests at 40 and 72 req/s on Bullet, at most CAP (240) sent to each GPU at a time;
                                         the others wait in arrival order in the client (their waiting time counts)
+  python bullet.py mistral7b ours       plain SGLang against TAILOR on the same SGLang servers, at RATES (default 8)
   python bullet.py mistral7b plain      the same on plain SGLang
 
 BULLET_RR  github.com/zejia-lin/BulletServe @ c4aa493 with the command line of its README
@@ -18,7 +19,7 @@ servers crash (out of memory, illegal memory access) within 12-43 s at 72 req/s.
 SGLang ignores per-request seeds, so answer lengths differ slightly from the vLLM runs. Limits on running requests are
 Bullet's / SGLang's own. Preemptions are SGLang's "retracted" requests, read from the server logs.
 """
-import asyncio, os, re, subprocess, sys, time
+import asyncio, os, re, shutil, subprocess, sys, time
 import aiohttp, numpy as np, orjson
 from huggingface_hub import hf_hub_download
 import harness
@@ -53,10 +54,12 @@ class SGServers(Servers):
             env["PATH"] = f"{PY.parent}:{env['PATH']}"      # flashinfer compiles its kernels with ninja
             env["CUDA_HOME"] = str(WORK / "ext" / "cuda126")   # ... and does not link with the CUDA 13 compiler of this machine
             env.update(CUDA_VISIBLE_DEVICES=str(g), **(MENV if self.bullet else {}))
+            env["BULLET_SHM_TAG"] = f"_gpu{g}_{os.getpid()}_{int(time.time())}"       # see tsc/ops/bullet.patch
             lp = LOGS / f"server_{self.model}_{'bullet' if self.bullet else 'sglang'}_gpu{g}.log"; self.logs.append(lp)
             cmd = [str(PY), "-m", "sglang.launch_server", "--model-path", os.path.dirname(hf_hub_download(MODELS[self.model]["id"], "config.json", local_files_only=True)), "--served-model-name", "m",
                    "--host", "127.0.0.1", "--port", str(PORTS[g]), "--dtype", "float16", "--context-length", str(MAX_MODEL_LEN),
-                   "--mem-fraction-static", MEM, "--max-prefill-tokens", "2048", "--disable-radix-cache", "--enable-metrics", "--log-level-http", "warning"]
+                   "--mem-fraction-static", MEM, "--max-prefill-tokens", "2048", "--disable-radix-cache", "--enable-metrics", "--log-level-http", "warning",
+                   "--decode-log-interval", "10"]          # SGLang refreshes its load gauges only when it logs
             if self.bullet: cmd += ["--enable-bullet-engine", "--mps-pipe-dir", MENV["CUDA_MPS_PIPE_DIRECTORY"]]
             f = open(lp, "w")
             self.procs.append(subprocess.Popen(cmd, env=env, stdout=f, stderr=f, start_new_session=True, cwd=str(LOGS)))
@@ -75,22 +78,22 @@ class SGServers(Servers):
         if self.bullet: mps(False)
 
     def retracted(self, g):
-        return float(sum(map(int, re.findall(r"#retracted_reqs: (\d+)", self.logs[g].read_text(errors="replace")))))
+        """requests thrown out of the KV cache so far; reads only what the log gained since the last call"""
+        if not hasattr(self, "tail"): self.tail = [[0, 0, b""], [0, 0, b""]]
+        t = self.tail[g]
+        with open(self.logs[g], "rb") as f: f.seek(t[0]); new = f.read()
+        t[0] += len(new); lines = (t[2] + new).split(b"\n"); t[2] = lines.pop()
+        t[1] += sum(int(x) for l in lines for x in re.findall(rb"#retracted_reqs: (\d+)", l))
+        return float(t[1])
 
 
 CAP = 0                                       # most requests at a GPU, 0 = no limit
 STATE = {}                                    # finished requests of the current run
 
 
-class SGRun(Run):
+class SGMix(Run):
+    """telemetry of an SGLang server under the names the controller uses"""
     extra = {}      # min_tokens >= 1 makes this SGLang version suppress the end token for good: every answer runs to max_tokens
-
-    async def handle(self, i):
-        if CAP:
-            self.rec[i]["gpu"] = i % 2          # fixed at arrival, only the sending waits
-            async with STATE.setdefault("sem", [asyncio.Semaphore(CAP), asyncio.Semaphore(CAP)])[i % 2]: await self.send(i, i % 2)
-        else: await self.send(i, i % 2)
-        if "err" not in self.rec[i]: STATE["done"] = STATE.get("done", 0) + 1
 
     async def kv_size(self):
         async with self.http.get(f"http://127.0.0.1:{PORTS[0]}/get_server_info") as r: d = await r.json(content_type=None)
@@ -104,10 +107,21 @@ class SGRun(Run):
             for a, b in (("token_usage", "kv_cache_usage_perc"), ("num_running_reqs", "num_requests_running"),
                          ("num_queue_reqs", "num_requests_waiting")):
                 if l.startswith(f"sglang:{a}{{"): d[b] = max(d[b], float(l.rsplit(" ", 1)[1]))
-        d["num_preemptions_total"] = self.sv.retracted(g) if self.stop.is_set() or not hasattr(self, "t0") else 0.
+        d["num_preemptions_total"] = self.sv.retracted(g)
+        # SGLang counts generated tokens only when a request ends; the controller needs them as they come
+        d["generation_tokens_total"] = float(sum(n for n, r in zip(self.prog, self.rec) if r and r.get("gpu") == g))
         # gauges are refreshed only while the engine works, so they stay at the last value when it is idle
         if not hasattr(self, "t0"): d["num_requests_running"] = 0.
         return d
+
+
+class SGRun(SGMix):
+    async def handle(self, i):
+        if CAP:
+            self.rec[i]["gpu"] = i % 2          # fixed at arrival, only the sending waits
+            async with STATE.setdefault("sem", [asyncio.Semaphore(CAP), asyncio.Semaphore(CAP)])[i % 2]: await self.send(i, i % 2)
+        else: await self.send(i, i % 2)
+        if "err" not in self.rec[i]: STATE["done"] = STATE.get("done", 0) + 1
 
 
 NAME = {True: "BULLET_RR", False: "SGLANG_RR"}
@@ -141,6 +155,33 @@ async def smoke(sv, model):
     if not ok: raise SystemExit(1)
 
 
+def ours(model):
+    """TAILOR on SGLang: the controller of adaptive.py unchanged, only the telemetry comes from SGLang"""
+    import adaptive as A
+    class SGTailor(A.ARun, SGMix): pass
+    return A, SGTailor
+
+
+async def run_ours(model, rates):
+    """plain SGLang and TAILOR on the same two SGLang servers, 3000 requests, tag longsg"""
+    A, SGTailor = ours(model); clf = Classifier(MODELS[model]["clf"]); reqs = load_prompts(model, "eval") * 3; C = A.CTX
+    prof = await A.profile(model); C["start"] = [prof["M_short"], prof["M_long"]]; C["tables"] = await A.lengths(model, clf)
+    C["target"] = dict.fromkeys(["TAILOR_ADAPT", "TAILOR_ADAPT_NC", "TAILOR_ADAPT_LV"], 0.20); C.update(live=A.Live(), model=model)
+    for k in ("survival", "tables"): C[k]["TAILOR_ADAPT_LV"] = C[k]["TAILOR_ADAPT_NC"]
+    for r in rates:
+        jobs = [m for m in ("SGLANG_RR", "TAILOR_ADAPT3_LV", "TAILOR_ADAPT2_NC", "TAILOR_ADAPT2")
+                if not (OUT / model / f"longsg__{m}__M0-0__r{r}__s0.json").exists()]
+        if not jobs: continue
+        async with SGServers(model, False) as sv:
+            await smoke(sv, model)
+            for m in jobs:
+                STATE.clear()
+                try: await guarded(sv, execute(sv, model, m, r, 0, "longsg", clf, None, reqs, run=SGRun if m == "SGLANG_RR" else SGTailor))
+                except Exception as e:
+                    print(f"{m} on SGLang RATE {r} FAILED: {type(e).__name__} {e}", flush=True); break
+    print("SGLANG DONE", flush=True)
+
+
 async def crashed(sv):
     while not any(p.poll() is not None for p in sv.procs) and not any("hit an exception" in l.read_text(errors="replace") for l in sv.logs):
         await asyncio.sleep(5)
@@ -163,6 +204,7 @@ async def main(model, what):
     if what == "smoke":
         async with SGServers(model, True) as sv: await smoke(sv, model)
         return
+    if what == "ours": return await run_ours(model, tuple(map(int, os.environ.get("RATES", "8").split())))
     reqs = load_prompts(model, "eval") * 3
     bullet = what != "plain"; name = NAME[bullet]; rates = (8, 40, 72)
     if what == "cap": cap = int(os.environ.get("CAP", 240)); name = f"BULLET_CAP{cap}"; rates = (40, 72)
@@ -176,6 +218,8 @@ async def main(model, what):
                 await guarded(sv, execute(sv, model, name, r, 0, "long", None, None, reqs, run=SGRun))
         except Exception as e:                  # lost requests never return: vLLM needs 6-8 minutes for the same traffic
             print(f"{name} RATE {r} FAILED: {type(e).__name__} {e}; finished {STATE.get('done', 0)} of {len(reqs)}", flush=True)
+        for g in (0, 1):                        # the next start overwrites the server logs
+            shutil.copy(LOGS / f"server_{model}_{'bullet' if bullet else 'sglang'}_gpu{g}.log", LOGS / f"run_{name}_r{r}_gpu{g}.log")
     print("BULLET DONE", flush=True)
 
 if __name__ == "__main__": asyncio.run(main(*sys.argv[1:3]))

@@ -23,6 +23,75 @@ index 0b6eac2..c76d8b0 100644
  #elif __aarch64__
  	case 9000: {
  		// Jetson TX2 offset is slightly different on CUDA 9.0.
+diff --git a/python/sglang/srt/bullet/constants.py b/python/sglang/srt/bullet/constants.py
+index f508452..be6b885 100644
+--- a/python/sglang/srt/bullet/constants.py
++++ b/python/sglang/srt/bullet/constants.py
+@@ -1,12 +1,19 @@
+ 
++import os
++
++# Two servers on one machine that each see a single GPU are both "rank 0": without a tag of their own they
++# replace each other's segments, and a decode process can attach to the other server's free list.
++_TAG = os.environ.get("BULLET_SHM_TAG", "")
++
++
+ class ShmName:
+     @staticmethod
+     def req_pool(rank: int):
+-        return f"reqpool_{rank}"
++        return f"reqpool_{rank}{_TAG}"
+     
+     @staticmethod
+     def kv_pool(rank: int):
+-        return f"kvpool_{rank}"
++        return f"kvpool_{rank}{_TAG}"
+ 
+ 
+ class DebugTy:
+diff --git a/python/sglang/srt/bullet/memory_pool_rpc_v2.py b/python/sglang/srt/bullet/memory_pool_rpc_v2.py
+index 99e9e70..e5dbb25 100644
+--- a/python/sglang/srt/bullet/memory_pool_rpc_v2.py
++++ b/python/sglang/srt/bullet/memory_pool_rpc_v2.py
+@@ -29,6 +29,8 @@ class ReqToTokenPoolRemoteClient:
+         self.max_context_len = shape[1]
+         self.device = self.req_to_token.device
+         self.free_slots = SharedRingArray(self.size, np.int64, name=ShmName.req_pool(gpu_id), create=create)
++        # prefill takes slots, decode gives them back: the counters need a lock across the two processes
++        self.atomic = SharedAtomicInt(f"/tmp/bullet_reqpool.lock_{ShmName.req_pool(gpu_id)}")
+ 
+     def write(self, indices, values):
+         self.req_to_token[indices] = values
+@@ -37,14 +39,14 @@ class ReqToTokenPoolRemoteClient:
+         return len(self.free_slots)
+ 
+     def alloc(self, need_size: int) -> List[int]:
+-        if need_size > len(self.free_slots):
+-            return None
+-
+-        select_index = self.free_slots.pop(need_size)
+-        return select_index
++        with self.atomic:
++            if need_size > len(self.free_slots):
++                return None
++            return [int(x) for x in self.free_slots.pop(need_size)]
+ 
+     def free(self, free_index: Union[int, List[int]]):
+-        self.free_slots.push(free_index)
++        with self.atomic:
++            self.free_slots.push(free_index)
+ 
+     def clear(self):
+         self.free_slots.clear()
+@@ -267,6 +269,8 @@ class TokenToKVPoolAllocatorRemoteClient(BaseTokenToKVPoolAllocator):
+         if self.is_not_in_free_group:
+             with self.atomic:
+                 self.free_slots.push(free_index)
++                # the other process may take these entries as soon as the lock is open: finish the GPU copy first
++                torch.cuda.current_stream().synchronize()
+         else:
+             self.free_group.append(free_index)
+ 
 diff --git a/python/sglang/srt/bullet_utils.py b/python/sglang/srt/bullet_utils.py
 index 9ac5708..f0d9d02 100644
 --- a/python/sglang/srt/bullet_utils.py
@@ -49,3 +118,30 @@ index 9ac5708..f0d9d02 100644
      }
      return tpcs[gpu_type]
  
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index f1664a9..eb5388f 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -1528,6 +1528,22 @@ class Scheduler(
+ 
+     def get_next_batch_to_run_decode(self):
+         # logger.info("get_next_batch_to_decode called")
++        # Retracted requests are prefilled again by this process. Put them back into the running batch, as
++        # get_next_batch_to_run() does; otherwise they are never decoded and keep their KV cache.
++        if self.last_batch and self.last_batch.forward_mode.is_extend():
++            last_bs = self.last_batch.batch_size()
++            exclude = [r for r in (self.chunked_req, self.last_batch.chunked_req) if r is not None]
++            if self.chunked_req:
++                self.tree_cache.cache_unfinished_req(self.chunked_req)
++                self.req_to_token_pool.free(self.chunked_req.req_pool_idx)
++            self.last_batch.filter_batch(chunked_req_to_exclude=exclude)
++            if self.last_batch.batch_size() < last_bs:
++                self.running_batch.batch_is_full = False
++            if not self.last_batch.is_empty():
++                if self.running_batch.is_empty():
++                    self.running_batch = self.last_batch
++                else:
++                    self.running_batch.merge_batch(self.last_batch)
+         # self.send_to_detokenizer.send_pyobj("hello world")
+         new_batch = self.get_new_batch_prefill()
+         if new_batch is not None:
