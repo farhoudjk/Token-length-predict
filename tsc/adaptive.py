@@ -1,7 +1,9 @@
 """Adaptive knees: TAILOR whose per-GPU admission limits move at run time.
 
-python adaptive.py MODEL [smoke|quick|long|fixq]     (resumable: finished runs are skipped)
+python adaptive.py MODEL [smoke|quick|long|fixq|night]     (resumable: finished runs are skipped)
 quick = rates 40 and 72, one repetition; the full study then reuses those runs
+night = whole comparison at rates 40 and 72 for a further model, controller constants unchanged (target 0.20 as chosen on
+        Mistral-7B, no per-model tuning), so 1000 requests per run, three repetitions
 long  = 3000 requests (evaluation pool three times, every copy with its own seed), so load outlasts the KV fill-up;
         uses the targets already chosen by the tuning runs
 
@@ -142,7 +144,7 @@ async def lengths(model, clf):
     return {"TAILOR_ADAPT": (T(L[~pl]), T(L[pl])), "TAILOR_ADAPT_NC": (T(L), T(L)), "TAILOR_ADAPT_OR": (T(L[~tl]), T(L[tl]))}
 
 
-async def main(model, smoke, quick=False, long=False, fixq=False):
+async def main(model, smoke, quick=False, long=False, fixq=False, night=False):
     clf = Classifier(MODELS[model]["clf"]); reqs = load_prompts(model, "eval"); prof = await profile(model)
     CTX["start"] = [prof["M_short"], prof["M_long"]]; CTX["tables"] = await lengths(model, clf)
     AD = ["TAILOR_ADAPT", "TAILOR_ADAPT_NC", "TAILOR_ADAPT_OR"]; CTX["target"] = dict.fromkeys(AD, 0.15)
@@ -168,6 +170,20 @@ async def main(model, smoke, quick=False, long=False, fixq=False):
         harness.OUT = WORK / "results_smoke"
         async with Servers(model, C) as sv:
             for m in AD: await execute(sv, model, m, 72, 0, "smokeA", clf, None, reqs)
+        return
+    if night:
+        FIX = [180, 240, 320, 500, 640]; R2 = [40, 72]
+        for M in FIX: await batch([M, M], [("sweep", "STATIC_RR", r, 100) for r in R2])
+        n = [[q["n_out"] for q in load(model, "sweep", "STATIC_RR", [M, M], r, 100)["requests"]] for M in FIX for r in R2]
+        CTX["oracle"] = [int(x) for x in np.median(np.array(n), 0) > MODELS[model]["theta"]]
+        CTX["target"] = dict.fromkeys(AD, 0.20)
+        print("starting knees", CTX["start"], "true LONG share", np.mean(CTX["oracle"]), flush=True)
+        for rep in range(3):
+            await batch(C, [("adapt", m, r, rep) for r in R2 for m in AD + ["TAILOR", "STATIC_RR"]])
+            for m in (240, 180):
+                CTX["fix"] = [m, m]; await batch(C, [(f"adaptfix{m}", "TAILOR_FIXQ", r, rep) for r in R2])
+            for M in FIX[:-1]: await batch([M, M], [("adapt", "STATIC_RR", r, rep) for r in R2])
+            print(f"NIGHT REP {rep} DONE", flush=True)
         return
     if fixq:
         reqs = reqs * 3
@@ -205,4 +221,4 @@ async def main(model, smoke, quick=False, long=False, fixq=False):
         print(f"REP {rep} DONE", flush=True)
 
 if __name__ == "__main__":
-    asyncio.run(main(sys.argv[1], "smoke" in sys.argv[2:], "quick" in sys.argv[2:], "long" in sys.argv[2:], "fixq" in sys.argv[2:]))
+    asyncio.run(main(sys.argv[1], "smoke" in sys.argv[2:], "quick" in sys.argv[2:], "long" in sys.argv[2:], "fixq" in sys.argv[2:], "night" in sys.argv[2:]))
