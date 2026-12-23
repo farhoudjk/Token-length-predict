@@ -283,7 +283,7 @@ async def main(model, smoke, quick=False, long=False, fixq=False, night=False, f
             for tag, meth, rate, rep, *tg in todo:
                 if tg: CTX["target"][meth] = tg[0]
                 for attempt in range(2):
-                    try: await execute(sv, model, meth, rate, rep, tag, clf, None, reqs); break
+                    try: await execute(sv, model, meth, rate, rep, tag, clf, CTX.get("pre") if meth == "PRESERVE" else None, reqs); break
                     except (RuntimeError, aiohttp.ClientError) as e:
                         print("  !! run failed", tag, meth, rate, rep, repr(e), flush=True); await asyncio.sleep(20)
 
@@ -334,11 +334,12 @@ async def main(model, smoke, quick=False, long=False, fixq=False, night=False, f
         B = "TAILOR_ADAPT_RND"; CTX["perm"] = np.random.default_rng(11).permutation(len(reqs)); CTX["target"][B] = 0.20
         CTX["survival"][B] = CTX["survival"]["TAILOR_ADAPT"]; CTX["tables"][B] = CTX["tables"]["TAILOR_ADAPT"]
         NEW = ["TAILOR_ADAPT2", "TAILOR_ADAPT2_NC", "TAILOR_ADAPT3", "TAILOR_ADAPT3_OR2"]
+        CTX["pre"] = Predictor(WORK / "preserve.pth")
         for rep in range(3):
             for r in (72, 8, 40) if rep == 0 else (72, 40):     # 8 req/s: about the service capacity, hardly any backlog
                 await batch(C, [("long", m, r, rep) for m in NEW + (["TAILOR_ADAPT2_OR2", "TAILOR_ADAPT2_RND"] if rep == 0 else []) + ["STATIC_RR"]])
                 CTX["fix"] = [240, 240]; await batch(C, [("longfix240", "TAILOR_FIXQ", r, rep)])
-                await batch([240, 240], [("long", m, r, rep) for m in ("SJF", "STATIC_RR")])
+                await batch([240, 240], [("long", m, r, rep) for m in ("SJF", "STATIC_RR", "PRESERVE", "LEAST_LOADED") if r > 8 or m in ("SJF", "STATIC_RR")])
                 await batch([180, 180], [("long", "STATIC_RR", r, rep)])
                 print(f"CONTRIB REP {rep} RATE {r} DONE", flush=True)
         return
