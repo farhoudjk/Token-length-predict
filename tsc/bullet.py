@@ -1,7 +1,8 @@
 """Bullet (ASPLOS'26) as a baseline: one Bullet server per GPU, requests spread round-robin.
 
   python bullet.py mistral7b smoke      GPU-partition self-test, then 100 requests at 8 req/s on Bullet
-  python bullet.py mistral7b run        the same 100-request check, then 3000 requests at 72 and 40 req/s on Bullet and on plain SGLang
+  python bullet.py mistral7b run        the same 100-request check, then 3000 requests at 72 and 40 req/s on Bullet
+  python bullet.py mistral7b plain      the same on plain SGLang
 
 BULLET_RR  github.com/zejia-lin/BulletServe @ c4aa493 with the command line of its README
            (--enable-bullet-engine: prefill and decode run concurrently in two processes that share the GPU through MPS).
@@ -10,6 +11,8 @@ BULLET_RR  github.com/zejia-lin/BulletServe @ c4aa493 with the command line of i
 SGLANG_RR  the same code base and options without Bullet: separates Bullet's effect from the engine (all other
            methods run on vLLM).
 Local changes (tsc/ops/bullet.patch): RTX A6000 = 42 TPCs; stream-mask offset for CUDA 13.0-13.2 drivers.
+Prompt batches are limited to 2048 tokens (vLLM's default) and memory to 80%: with SGLang's 16384 tokens and 85% the Bullet
+servers crash (out of memory, illegal memory access) within 12-43 s at 72 req/s.
 SGLang ignores per-request seeds, so answer lengths differ slightly from the vLLM runs. Limits on running requests are
 Bullet's / SGLang's own. Preemptions are SGLang's "retracted" requests, read from the server logs.
 """
@@ -23,7 +26,7 @@ from common import *
 SRC = WORK / "ext" / "bullet"; PY = WORK / "ext" / "bullet-venv" / "bin" / "python"
 MPS = SRC / "log" / "mps"
 MENV = dict(CUDA_MPS_PIPE_DIRECTORY=str(MPS / "nvidia-mps"), CUDA_MPS_LOG_DIRECTORY=str(MPS / "nvidia-log"))
-MEM = os.environ.get("BULLET_MEM", "0.85")
+MEM = os.environ.get("BULLET_MEM", "0.80")
 
 
 def mps(on):
@@ -51,7 +54,7 @@ class SGServers(Servers):
             lp = LOGS / f"server_{self.model}_{'bullet' if self.bullet else 'sglang'}_gpu{g}.log"; self.logs.append(lp)
             cmd = [str(PY), "-m", "sglang.launch_server", "--model-path", os.path.dirname(hf_hub_download(MODELS[self.model]["id"], "config.json", local_files_only=True)), "--served-model-name", "m",
                    "--host", "127.0.0.1", "--port", str(PORTS[g]), "--dtype", "float16", "--context-length", str(MAX_MODEL_LEN),
-                   "--mem-fraction-static", MEM, "--disable-radix-cache", "--enable-metrics", "--log-level-http", "warning"]
+                   "--mem-fraction-static", MEM, "--max-prefill-tokens", "2048", "--disable-radix-cache", "--enable-metrics", "--log-level-http", "warning"]
             if self.bullet: cmd += ["--enable-bullet-engine", "--mps-pipe-dir", MENV["CUDA_MPS_PIPE_DIRECTORY"]]
             f = open(lp, "w")
             self.procs.append(subprocess.Popen(cmd, env=env, stdout=f, stderr=f, start_new_session=True, cwd=str(LOGS)))
@@ -133,7 +136,7 @@ async def main(model, what):
         async with SGServers(model, True) as sv: await smoke(sv, model)
         return
     reqs = load_prompts(model, "eval") * 3
-    for bullet, name in ((True, "BULLET_RR"), (False, "SGLANG_RR")):
+    for bullet, name in [(what == "run", NAME[what == "run"])]:
         todo = [r for r in (72, 40) if not (OUT / model / f"long__{name}__M0-0__r{r}__s0.json").exists()]
         if todo:
             async with SGServers(model, bullet) as sv:
