@@ -1,8 +1,9 @@
 """Adaptive knees: TAILOR whose per-GPU admission limits move at run time.
 
-python adaptive.py MODEL [smoke|quick|long|fixq|night|fix2]     (resumable: finished runs are skipped)
+python adaptive.py MODEL [smoke|quick|long|fixq|night|fix2|first]     (resumable: finished runs are skipped)
 quick = rates 40 and 72, one repetition; the full study then reuses those runs
 fix2  = whole-answer forecast (TAILOR_ADAPT2*): 1000-request check, then 3000 requests against the fixed limits
+first = class-first stealing (TAILOR_ADAPT3*), 3000 requests at 72 req/s
 night = whole comparison at rates 40 and 72 for a further model, controller constants unchanged (target 0.20 as chosen on
         Mistral-7B, no per-model tuning), so 1000 requests per run, three repetitions
 long  = 3000 requests (evaluation pool three times, every copy with its own seed), so load outlasts the KV fill-up;
@@ -20,9 +21,13 @@ TAILOR_ADAPT_NC  same controller and start, no classes (round-robin preference, 
 TAILOR_ADAPT2*   same three variants, whole-answer forecast: the expected KV peak while the running requests finish, from the
                  class length distribution. While that peak is >= 0.90 nothing is admitted (the limit is
                  kept STEP below the active count); CUT and the speed HOLD are unchanged.
+TAILOR_ADAPT3*   ADAPT2 with class-first stealing: a GPU with room takes the oldest waiting request of its own class
+                 (GPU 0 SHORT, GPU 1 LONG) and steals the oldest of the other class only if its own has none waiting.
+                 ADAPT2 takes the oldest waiting request whatever its class.
 TAILOR_FIXQ      no classes, same shared queue, but the limits never move: separates the queue from the adaptation
 TAILOR_ADAPT_OR  same, true classes: majority outcome of independent rep-100 generations. Upper bound, not deployable.
 """
+from collections import deque
 import harness
 from harness import *
 from campaign import RATES, STATIC, burst, profile
@@ -42,11 +47,22 @@ def remaining_table(lens):
     return out
 
 
+class ClassLine:
+    """Waiting line with one FIFO per class; same calls as the asyncio.Queue it replaces."""
+    def __init__(self, cls): self.cls, self.q = cls, (deque(), deque())
+    async def put(self, i): self.q[self.cls(i)].append(i)
+    def qsize(self): return len(self.q[0]) + len(self.q[1])
+    def empty(self): return not self.qsize()
+    def take(self, own): return (self.q[own] or self.q[1 - own]).popleft()
+
+
 class ARun(Run):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
-        self.fixed = self.method == "TAILOR_FIXQ"; self.whole = "ADAPT2" in self.method
-        self.base = self.method.replace("ADAPT2", "ADAPT")
+        self.fixed = self.method == "TAILOR_FIXQ"; self.first = "ADAPT3" in self.method
+        self.whole = self.first or "ADAPT2" in self.method
+        self.base = self.method.replace("ADAPT2", "ADAPT").replace("ADAPT3", "ADAPT")
+        if self.first: self.queue = ClassLine(lambda i: int(self.rec[i]["p_long"] > .5))
         self.adapt = self.fixed or self.method.startswith("TAILOR_ADAPT"); self.trace = []; self.last = [None, None]
         if self.adapt:
             self.M = list(CTX["fix"] if self.fixed else CTX["start"]); self.on = [set(), set()]
@@ -116,14 +132,27 @@ class ARun(Run):
         if not self.adapt: return await super().drain_guarded()
         if self.fixed: return await super().drain_guarded()
         c = asyncio.create_task(self.control())
-        await super().drain_guarded()
+        await (self.drain_class_first() if self.first else super().drain_guarded())
         if c.done(): c.result()                    # surface a controller crash: the run is then not saved
         c.cancel()
+
+    async def drain_class_first(self):
+        """drain_guarded with one difference: which waiting request the chosen GPU takes"""
+        self.n_steal = 0
+        while not (self.all_arrived.is_set() and self.queue.empty()):
+            ok = [g for g in (0, 1) if self.active[g] < self.M[g] and self.kv[g] + self.kv_extra[g] < DELTA_KV]
+            if self.queue.empty() or not ok:
+                await asyncio.sleep(0.02); continue
+            g = min(ok, key=lambda g: self.kv[g] + self.kv_extra[g])
+            i = self.queue.take(g); self.n_steal += self.queue.cls(i) != g
+            self.kv_extra[g] += self.reqs[i]["n_in"] / self.kv_tokens
+            self.spawn(self.tracked(i, g)); await asyncio.sleep(0)
 
     async def go(self):
         d = await super().go()
         if self.adapt:
             d["trace"] = self.trace
+            if self.first: d["stolen"] = self.n_steal
             d["ctl"] = dict(start=CTX["fix"] if self.fixed else CTX["start"], target=CTX["target"].get(self.base), ceil=CEIL, step=STEP, cut=CUT,
                             period=PERIOD, cooldown=COOLDOWN, horizon=HORIZON)
         return d
@@ -173,7 +202,7 @@ async def lengths(model, clf):
     return {"TAILOR_ADAPT": (T(L[~pl]), T(L[pl])), "TAILOR_ADAPT_NC": (T(L), T(L)), "TAILOR_ADAPT_OR": (T(L[~tl]), T(L[tl]))}
 
 
-async def main(model, smoke, quick=False, long=False, fixq=False, night=False, fix2=False):
+async def main(model, smoke, quick=False, long=False, fixq=False, night=False, fix2=False, first=False):
     clf = Classifier(MODELS[model]["clf"]); reqs = load_prompts(model, "eval"); prof = await profile(model)
     CTX["start"] = [prof["M_short"], prof["M_long"]]; CTX["tables"] = await lengths(model, clf)
     AD = ["TAILOR_ADAPT", "TAILOR_ADAPT_NC", "TAILOR_ADAPT_OR"]; CTX["target"] = dict.fromkeys(AD, 0.15)
@@ -214,13 +243,16 @@ async def main(model, smoke, quick=False, long=False, fixq=False, night=False, f
             for M in FIX[:-1]: await batch([M, M], [("adapt", "STATIC_RR", r, rep) for r in R2])
             print(f"NIGHT REP {rep} DONE", flush=True)
         return
-    if fix2:
+    if fix2 or first:
         A2 = ["TAILOR_ADAPT2", "TAILOR_ADAPT2_NC", "TAILOR_ADAPT2_OR"]; CTX["target"] = dict.fromkeys(AD, 0.20)
         from glob import glob
         n = [[q["n_out"] for q in json.load(open(f))["requests"]] for f in glob(str(OUT / model / "sweep__STATIC_RR__*__s100.json"))]
         CTX["oracle"] = [int(x) for x in np.median(np.array(n), 0) > MODELS[model]["theta"]] * 3
-        await batch(C, [("adapt", m, 72, 0) for m in A2[:2]]); print("CHECK DONE", flush=True)
+        if not first: await batch(C, [("adapt", m, 72, 0) for m in A2[:2]]); print("CHECK DONE", flush=True)
         reqs = reqs * 3
+        if first:
+            await batch(C, [("long", m, 72, 0) for m in ("TAILOR_ADAPT3", "TAILOR_ADAPT3_OR")]); print("FIRST DONE", flush=True)
+            return
         for r in (72, 40):
             await batch(C, [("long", m, r, 0) for m in A2 + ["STATIC_RR"]])
             CTX["fix"] = [180, 180]; await batch(C, [("longfix180", "TAILOR_FIXQ", r, 0)])
@@ -264,4 +296,4 @@ async def main(model, smoke, quick=False, long=False, fixq=False, night=False, f
         print(f"REP {rep} DONE", flush=True)
 
 if __name__ == "__main__":
-    asyncio.run(main(sys.argv[1], "smoke" in sys.argv[2:], "quick" in sys.argv[2:], "long" in sys.argv[2:], "fixq" in sys.argv[2:], "night" in sys.argv[2:], "fix2" in sys.argv[2:]))
+    asyncio.run(main(sys.argv[1], "smoke" in sys.argv[2:], "quick" in sys.argv[2:], "long" in sys.argv[2:], "fixq" in sys.argv[2:], "night" in sys.argv[2:], "fix2" in sys.argv[2:], "first" in sys.argv[2:]))
