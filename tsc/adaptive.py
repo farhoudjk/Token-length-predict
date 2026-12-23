@@ -1,7 +1,8 @@
 """Adaptive knees: TAILOR whose per-GPU admission limits move at run time.
 
-python adaptive.py MODEL [smoke|quick|long|fixq|night]     (resumable: finished runs are skipped)
+python adaptive.py MODEL [smoke|quick|long|fixq|night|fix2]     (resumable: finished runs are skipped)
 quick = rates 40 and 72, one repetition; the full study then reuses those runs
+fix2  = whole-answer forecast (TAILOR_ADAPT2*): 1000-request check, then 3000 requests against the fixed limits
 night = whole comparison at rates 40 and 72 for a further model, controller constants unchanged (target 0.20 as chosen on
         Mistral-7B, no per-model tuning), so 1000 requests per run, three repetitions
 long  = 3000 requests (evaluation pool three times, every copy with its own seed), so load outlasts the KV fill-up;
@@ -16,6 +17,9 @@ using the length distribution of its class measured on the profiling pool (never
 
 TAILOR_ADAPT     classes from the TAILOR classifier
 TAILOR_ADAPT_NC  same controller and start, no classes (round-robin preference, one length distribution)
+TAILOR_ADAPT2*   same three variants, whole-answer forecast: the expected KV peak while the running requests finish, from the
+                 class length distribution. While that peak is >= 0.90 nothing is admitted (the limit is
+                 kept STEP below the active count); CUT and the speed HOLD are unchanged.
 TAILOR_FIXQ      no classes, same shared queue, but the limits never move: separates the queue from the adaptation
 TAILOR_ADAPT_OR  same, true classes: majority outcome of independent rep-100 generations. Upper bound, not deployable.
 """
@@ -41,11 +45,13 @@ def remaining_table(lens):
 class ARun(Run):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
-        self.fixed = self.method == "TAILOR_FIXQ"
+        self.fixed = self.method == "TAILOR_FIXQ"; self.whole = "ADAPT2" in self.method
+        self.base = self.method.replace("ADAPT2", "ADAPT")
         self.adapt = self.fixed or self.method.startswith("TAILOR_ADAPT"); self.trace = []; self.last = [None, None]
         if self.adapt:
             self.M = list(CTX["fix"] if self.fixed else CTX["start"]); self.on = [set(), set()]
-            self.tab = CTX["tables"]["TAILOR_ADAPT_NC" if self.fixed else self.method]
+            self.tab = CTX["tables"]["TAILOR_ADAPT_NC" if self.fixed else self.base]
+            if self.whole: self.surv = CTX["survival"][self.base]
 
     async def metrics(self, g):
         d = await super().metrics(g); self.last[g] = (time.perf_counter(), d); return d
@@ -57,9 +63,9 @@ class ARun(Run):
         finally: self.on[g].discard(i)
 
     async def handle(self, i):
-        if self.method in ("TAILOR_ADAPT_NC", "TAILOR_FIXQ"):
+        if self.base in ("TAILOR_ADAPT_NC", "TAILOR_FIXQ"):
             self.rec[i]["p_long"] = 0.; return await self.tailor(i, i % 2)
-        if self.method == "TAILOR_ADAPT_OR":
+        if self.base == "TAILOR_ADAPT_OR":
             c = CTX["oracle"][i]; self.rec[i]["p_long"] = float(c); return await self.tailor(i, c)
         await super().handle(i)
 
@@ -75,6 +81,10 @@ class ARun(Run):
         await self.tracked(i, g)
 
     def forecast(self, g, itl):
+        if self.whole:
+            on = list(self.on[g])
+            return kv_peak(np.array([self.reqs[i]["n_in"] for i in on]), np.array([self.prog[i] for i in on], int),
+                           np.array([self.rec[i]["p_long"] > .5 for i in on], int), self.surv) / self.kv_tokens
         can = HORIZON / itl if itl else 0
         grow = sum(min(can, self.tab[int(self.rec[i]["p_long"] > .5)][min(self.prog[i], MAX_OUT)]) for i in self.on[g])
         return self.kv[g] + grow / self.kv_tokens
@@ -92,8 +102,10 @@ class ARun(Run):
                 if (p > pre[g] or self.kv[g] >= DELTA_KV):
                     if now >= cool[g]:
                         self.M[g] = max(FLOOR, int(CUT * min(self.M[g], self.active[g]))); cool[g] = now + COOLDOWN; act = "cut"
-                elif itl > CTX["target"][self.method]: act = "hold_speed"
-                elif fut >= DELTA_KV: act = "hold_kv"
+                elif itl > CTX["target"][self.base] and not (self.whole and fut >= DELTA_KV): act = "hold_speed"
+                elif fut >= DELTA_KV:
+                    act = "hold_kv"
+                    if self.whole: self.M[g] = min(self.M[g], max(FLOOR, self.active[g] - STEP))   # below active: no refill
                 elif not self.queue.empty() and self.active[g] >= .95 * self.M[g] and self.M[g] < CEIL and now >= cool[g]:
                     self.M[g] = min(CEIL, self.M[g] + STEP); act = "raise"
                 pre[g] = p
@@ -112,7 +124,7 @@ class ARun(Run):
         d = await super().go()
         if self.adapt:
             d["trace"] = self.trace
-            d["ctl"] = dict(start=CTX["fix"] if self.fixed else CTX["start"], target=CTX["target"].get(self.method), ceil=CEIL, step=STEP, cut=CUT,
+            d["ctl"] = dict(start=CTX["fix"] if self.fixed else CTX["start"], target=CTX["target"].get(self.base), ceil=CEIL, step=STEP, cut=CUT,
                             period=PERIOD, cooldown=COOLDOWN, horizon=HORIZON)
         return d
 
@@ -122,6 +134,22 @@ harness.Run = ARun                                 # execute() builds this class
 
 def load(model, tag, meth, M, rate, rep):
     return json.load(open(OUT / model / f"{tag}__{meth}__M{M[0]}-{M[1]}__r{rate}__s{rep}.json"))
+
+
+AHEAD = np.array([0, 32, 64, 128, 256, 384, 512, 768, 1024, 1536, 2048])     # tokens ahead, all requests advance together
+
+
+def survival(lens):
+    """P(length > n) for n = 0..2*MAX_OUT+1"""
+    L = np.sort(np.asarray(lens)); return 1 - np.searchsorted(L, np.arange(2 * MAX_OUT + 2), side="right") / len(L)
+
+
+def kv_peak(n_in, n, cls, surv):
+    """Largest expected number of KV tokens held by requests with n_in prompt and n produced tokens, if none is added."""
+    if not len(n): return 0.
+    n = np.minimum(n, MAX_OUT)[:, None]; k = n + AHEAD; S = surv[cls]                # (requests, lengths)
+    now = np.take_along_axis(S, n, 1); p = np.where(now > 0, np.take_along_axis(S, k, 1) / np.maximum(now, 1e-9), AHEAD == 0)
+    return float((p * (n_in[:, None] + k)).sum(0).max())
 
 
 def pick(c):
@@ -140,11 +168,12 @@ async def lengths(model, clf):
     L = np.array(json.load(open(f))); pl = np.array([clf.predict(p["prompt"]) > .5 for p in P]); tl = L > MODELS[model]["theta"]
     print(f"profile pool: classifier accuracy {np.mean(pl == tl):.2f} (always-majority {max(tl.mean(), 1 - tl.mean()):.2f}); "
           f"mean tokens predicted S/L {L[~pl].mean():.0f}/{L[pl].mean():.0f}, true S/L {L[~tl].mean():.0f}/{L[tl].mean():.0f}", flush=True)
-    T = remaining_table
+    T = remaining_table; V = lambda a, b: np.stack([survival(a), survival(b)])
+    CTX["survival"] = {"TAILOR_ADAPT": V(L[~pl], L[pl]), "TAILOR_ADAPT_NC": V(L, L), "TAILOR_ADAPT_OR": V(L[~tl], L[tl])}
     return {"TAILOR_ADAPT": (T(L[~pl]), T(L[pl])), "TAILOR_ADAPT_NC": (T(L), T(L)), "TAILOR_ADAPT_OR": (T(L[~tl]), T(L[tl]))}
 
 
-async def main(model, smoke, quick=False, long=False, fixq=False, night=False):
+async def main(model, smoke, quick=False, long=False, fixq=False, night=False, fix2=False):
     clf = Classifier(MODELS[model]["clf"]); reqs = load_prompts(model, "eval"); prof = await profile(model)
     CTX["start"] = [prof["M_short"], prof["M_long"]]; CTX["tables"] = await lengths(model, clf)
     AD = ["TAILOR_ADAPT", "TAILOR_ADAPT_NC", "TAILOR_ADAPT_OR"]; CTX["target"] = dict.fromkeys(AD, 0.15)
@@ -185,6 +214,20 @@ async def main(model, smoke, quick=False, long=False, fixq=False, night=False):
             for M in FIX[:-1]: await batch([M, M], [("adapt", "STATIC_RR", r, rep) for r in R2])
             print(f"NIGHT REP {rep} DONE", flush=True)
         return
+    if fix2:
+        A2 = ["TAILOR_ADAPT2", "TAILOR_ADAPT2_NC", "TAILOR_ADAPT2_OR"]; CTX["target"] = dict.fromkeys(AD, 0.20)
+        from glob import glob
+        n = [[q["n_out"] for q in json.load(open(f))["requests"]] for f in glob(str(OUT / model / "sweep__STATIC_RR__*__s100.json"))]
+        CTX["oracle"] = [int(x) for x in np.median(np.array(n), 0) > MODELS[model]["theta"]] * 3
+        await batch(C, [("adapt", m, 72, 0) for m in A2[:2]]); print("CHECK DONE", flush=True)
+        reqs = reqs * 3
+        for r in (72, 40):
+            await batch(C, [("long", m, r, 0) for m in A2 + ["STATIC_RR"]])
+            CTX["fix"] = [180, 180]; await batch(C, [("longfix180", "TAILOR_FIXQ", r, 0)])
+            CTX["fix"] = [240, 240]; await batch(C, [("longfix240", "TAILOR_FIXQ", r, 0)])
+            for M in (180, 240, 320, 500): await batch([M, M], [("long", "STATIC_RR", r, 0)])
+            print(f"FIX2 RATE {r} DONE", flush=True)
+        return
     if fixq:
         reqs = reqs * 3
         async with Servers(model, C) as sv:
@@ -221,4 +264,4 @@ async def main(model, smoke, quick=False, long=False, fixq=False, night=False):
         print(f"REP {rep} DONE", flush=True)
 
 if __name__ == "__main__":
-    asyncio.run(main(sys.argv[1], "smoke" in sys.argv[2:], "quick" in sys.argv[2:], "long" in sys.argv[2:], "fixq" in sys.argv[2:], "night" in sys.argv[2:]))
+    asyncio.run(main(sys.argv[1], "smoke" in sys.argv[2:], "quick" in sys.argv[2:], "long" in sys.argv[2:], "fixq" in sys.argv[2:], "night" in sys.argv[2:], "fix2" in sys.argv[2:]))
