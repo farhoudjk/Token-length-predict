@@ -1,8 +1,10 @@
 """Adaptive knees: TAILOR whose per-GPU admission limits move at run time.
 
-python adaptive.py MODEL [smoke|quick|long|fixq|night|fix2|first]     (resumable: finished runs are skipped)
+python adaptive.py MODEL [smoke|quick|long|fixq|night|fix2|first|contrib]     (resumable: finished runs are skipped)
 quick = rates 40 and 72, one repetition; the full study then reuses those runs
 fix2  = whole-answer forecast (TAILOR_ADAPT2*): 1000-request check, then 3000 requests against the fixed limits
+contrib = 3000 requests: which part gives what (limits, queue, forecast, class-first stealing); repetitions 1 and 2 for the
+          methods that carry the comparison
 first = class-first stealing (TAILOR_ADAPT3*), 3000 requests at 72 req/s
 night = whole comparison at rates 40 and 72 for a further model, controller constants unchanged (target 0.20 as chosen on
         Mistral-7B, no per-model tuning), so 1000 requests per run, three repetitions
@@ -205,7 +207,7 @@ async def lengths(model, clf):
     return {"TAILOR_ADAPT": (T(L[~pl]), T(L[pl])), "TAILOR_ADAPT_NC": (T(L), T(L)), "TAILOR_ADAPT_OR": (T(L[~tl]), T(L[tl]))}
 
 
-async def main(model, smoke, quick=False, long=False, fixq=False, night=False, fix2=False, first=False):
+async def main(model, smoke, quick=False, long=False, fixq=False, night=False, fix2=False, first=False, contrib=False):
     clf = Classifier(MODELS[model]["clf"]); reqs = load_prompts(model, "eval"); prof = await profile(model)
     CTX["start"] = [prof["M_short"], prof["M_long"]]; CTX["tables"] = await lengths(model, clf)
     AD = ["TAILOR_ADAPT", "TAILOR_ADAPT_NC", "TAILOR_ADAPT_OR"]; CTX["target"] = dict.fromkeys(AD, 0.15)
@@ -245,6 +247,22 @@ async def main(model, smoke, quick=False, long=False, fixq=False, night=False, f
                 CTX["fix"] = [m, m]; await batch(C, [(f"adaptfix{m}", "TAILOR_FIXQ", r, rep) for r in R2])
             for M in FIX[:-1]: await batch([M, M], [("adapt", "STATIC_RR", r, rep) for r in R2])
             print(f"NIGHT REP {rep} DONE", flush=True)
+        return
+    if contrib:
+        from glob import glob
+        CTX["target"] = dict.fromkeys(AD, 0.20); reqs = reqs * 3
+        n = [[q["n_out"] for q in json.load(open(f))["requests"]] for f in glob(str(OUT / model / "sweep__STATIC_RR__*__s100.json"))]
+        CTX["oracle"] = [int(x) for x in np.median(np.array(n), 0) > MODELS[model]["theta"]] * 3
+        q = np.array([x["n_out"] for x in load(model, "long", "TAILOR_ADAPT_NC", C, 72, 0)["requests"]]); lab = np.array(CTX["oracle"]) > 0
+        CTX["survival"]["OR2"] = np.stack([survival(q[~lab]), survival(q[lab])])
+        NEW = ["TAILOR_ADAPT2", "TAILOR_ADAPT2_NC", "TAILOR_ADAPT3", "TAILOR_ADAPT3_OR2"]
+        for rep in range(3):
+            for r in (72, 40):
+                await batch(C, [("long", m, r, rep) for m in NEW + (["TAILOR_ADAPT2_OR2"] if rep == 0 else []) + ["STATIC_RR"]])
+                CTX["fix"] = [240, 240]; await batch(C, [("longfix240", "TAILOR_FIXQ", r, rep)])
+                await batch([240, 240], [("long", m, r, rep) for m in ("SJF", "STATIC_RR")])
+                await batch([180, 180], [("long", "STATIC_RR", r, rep)])
+                print(f"CONTRIB REP {rep} RATE {r} DONE", flush=True)
         return
     if fix2 or first:
         A2 = ["TAILOR_ADAPT2", "TAILOR_ADAPT2_NC", "TAILOR_ADAPT2_OR"]; CTX["target"] = dict.fromkeys(AD, 0.20)
@@ -304,4 +322,4 @@ async def main(model, smoke, quick=False, long=False, fixq=False, night=False, f
         print(f"REP {rep} DONE", flush=True)
 
 if __name__ == "__main__":
-    asyncio.run(main(sys.argv[1], "smoke" in sys.argv[2:], "quick" in sys.argv[2:], "long" in sys.argv[2:], "fixq" in sys.argv[2:], "night" in sys.argv[2:], "fix2" in sys.argv[2:], "first" in sys.argv[2:]))
+    asyncio.run(main(sys.argv[1], "smoke" in sys.argv[2:], "quick" in sys.argv[2:], "long" in sys.argv[2:], "fixq" in sys.argv[2:], "night" in sys.argv[2:], "fix2" in sys.argv[2:], "first" in sys.argv[2:], "contrib" in sys.argv[2:]))
