@@ -335,11 +335,22 @@ async def main(model, smoke, quick=False, long=False, fixq=False, night=False, f
         CTX["survival"][B] = CTX["survival"]["TAILOR_ADAPT"]; CTX["tables"][B] = CTX["tables"]["TAILOR_ADAPT"]
         NEW = ["TAILOR_ADAPT2", "TAILOR_ADAPT2_NC", "TAILOR_ADAPT3", "TAILOR_ADAPT3_OR2"]
         CTX["pre"] = Predictor(WORK / "preserve.pth")
-        for rep in range(3):
-            for r in (72, 8, 40) if rep == 0 else (72, 40):     # 8 req/s: about the service capacity, hardly any backlog
-                await batch(C, [("long", m, r, rep) for m in NEW + (["TAILOR_ADAPT2_OR2", "TAILOR_ADAPT2_RND"] if rep == 0 else []) + ["STATIC_RR"]])
+        B = "TAILOR_ADAPT_LV"; CTX.update(live=Live(), model=model); CTX["target"][B] = 0.20
+        for k in ("survival", "tables"): CTX[k][B] = CTX[k]["TAILOR_ADAPT_NC"]
+        # rep 0: class-first placebo (is it the class information or the stealing order?), then the missing baselines
+        for r in (72, 40): await batch(C, [("long", "TAILOR_ADAPT3_RND", r, 0)])
+        for r in (72, 40): await batch([240, 240], [("long", m, r, 0) for m in ("PRESERVE", "LEAST_LOADED", "SJF")])
+        for r in (72, 8, 40): await batch(C, [("long", m, r, 0) for m in NEW + ["TAILOR_ADAPT2_OR2", "TAILOR_ADAPT2_RND", "STATIC_RR"]])
+        print("CONTRIB REP 0 DONE", flush=True)
+        for rep in (1, 2):                                    # main comparison first at both rates, then everything else
+            for r in (72, 40):
+                await batch(C, [("long", m, r, rep) for m in ("TAILOR_ADAPT3_LV", "TAILOR_ADAPT2_NC", "TAILOR_ADAPT2")])
                 CTX["fix"] = [240, 240]; await batch(C, [("longfix240", "TAILOR_FIXQ", r, rep)])
-                await batch([240, 240], [("long", m, r, rep) for m in ("SJF", "STATIC_RR", "PRESERVE", "LEAST_LOADED") if r > 8 or m in ("SJF", "STATIC_RR")])
+                await batch([240, 240], [("long", "STATIC_RR", r, rep)])
+                print(f"CONTRIB REP {rep} RATE {r} MAIN DONE", flush=True)
+            for r in (72, 40):
+                await batch(C, [("long", m, r, rep) for m in ("TAILOR_ADAPT3_RND", "TAILOR_ADAPT3", "TAILOR_ADAPT3_OR2", "STATIC_RR")])
+                await batch([240, 240], [("long", m, r, rep) for m in ("PRESERVE", "LEAST_LOADED", "SJF")])
                 await batch([180, 180], [("long", "STATIC_RR", r, rep)])
                 print(f"CONTRIB REP {rep} RATE {r} DONE", flush=True)
         return
