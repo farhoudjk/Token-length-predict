@@ -184,9 +184,10 @@ async def main(model, smoke, quick=False, long=False):
     print("time-per-token targets", tg, flush=True); json.dump(tg, open(OUT / model / "adapt_target.json", "w"))
     HI = [r for r in rates if r > 8]               # at 8 req/s nothing waits, so the limits never move
     for rep in range(1 if quick else 3):
-        await batch(C, [("adapt", m, r, rep) for r in HI for m in AD + ["TAILOR"] + (["STATIC_RR"] if B[r] == CEIL else [])])
-        for M in sorted({B[r] for r in HI} - {CEIL}):
-            await batch([M, M], [("adapt", "STATIC_RR", r, rep) for r in HI if B[r] == M])
+        await batch(C, [("adapt", m, r, rep) for r in HI for m in AD + ["TAILOR", "STATIC_RR"]])
+        # a deployed static limit cannot follow the load: every fixed value runs at every rate.
+        # The per-rate best (B) is only an upper bound for static, not a deployable baseline.
+        for M in (500, 320): await batch([M, M], [("adapt", "STATIC_RR", r, rep) for r in HI])
         print(f"REP {rep} DONE", flush=True)
 
 if __name__ == "__main__":
