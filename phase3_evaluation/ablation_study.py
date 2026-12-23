@@ -16,8 +16,7 @@ ABL_NO_LOAD   Class routing only: SHORT → SHORT server, LONG → LONG server.
 ABL_NO_CLASS  No class-based routing: preferred server alternates
               round-robin, then KV-aware spillover/overflow + SM stealing.
 
-Token budgets (max_tokens 512 SHORT / 2048 LONG) always follow the classifier
-used by the variant. ABL_NO_CLASS keeps the default classifier's budgets so
+Every request has the same token budget (max_tokens 2048) in every variant, so
 that only the routing decision changes.
 
 Prerequisite for ABL_T500 — train the 500-token classifier on the same

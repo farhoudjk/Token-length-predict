@@ -19,6 +19,8 @@ Written 2026-12-23 (Toronto time), before the pod maintenance of 17:45-23:45 the
 6. Rerun the last command, e.g. `venv/bin/python -u repo/tsc/adaptive.py dsl8 fix2`. Finished runs are skipped.
 
 ## Findings so far
+- The FSE code cut predicted-SHORT answers at 512 tokens (all methods, following the classifier). Fixed on this branch: 2048 for
+  every request. The older `ablation_results*.csv` were made with the cut. All runs under `tsc/` always used 2048 for everyone.
 - Released overflow drain (GPU utilisation < 15 %) dominates TAILOR's TTFT tail; the revised drain removes most of it.
 - Classifier on the Mistral-7B evaluation prompts: 51 % accuracy, AUC 0.57. On the profiling prompts: 55 % (majority 54 %)
   for Mistral-7B, 57 % (majority 65 %) for DeepSeek-R1-Distill-Llama-8B. Class-free variants match or beat it.

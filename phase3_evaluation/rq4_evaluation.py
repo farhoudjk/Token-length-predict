@@ -131,11 +131,10 @@ SAMPLING_PARAMS = SamplingParams(
     stop=["<|eot_id|>", "<|end_of_text|>"],
 )
 
-# Per-class token budgets for ADAPTIVE mode
-# Classifier predicts SHORT → cap at 512 tokens (fast decode, slots freed quickly)
-# Classifier predicts LONG  → allow up to 2048 tokens (full output)
-MAX_TOKENS_SHORT = 512
-MAX_TOKENS_LONG  = 2048
+# Same output limit for every request: the predicted class may change routing, never the answer.
+# (Earlier results in this repo cut predicted-SHORT answers at 512 tokens.)
+MAX_TOKENS_SHORT = MAX_OUTPUT_TOKENS
+MAX_TOKENS_LONG  = MAX_OUTPUT_TOKENS
 
 def make_sampling_params(cls: str) -> SamplingParams:
     """Create per-request SamplingParams based on classifier prediction."""
@@ -830,10 +829,7 @@ async def _dispatcher(
     Primary routing  : load score = (active/m_seq) + kv_util
     Work-stealing    : triggered by real GPU SM utilisation (via pynvml)
                        when EITHER GPU drops below SM_IDLE_THRESHOLD
-    Token budget     : always from ORIGINAL classifier prediction
-                       pred=0 → cls="SHORT" → max_tokens=512
-                       pred=1 → cls="LONG"  → max_tokens=2048
-                       Routing destination ≠ token budget
+    Token budget     : max_tokens=2048 for every request, whatever the class
 
     Overflow queue   : requests that can't be dispatched immediately go here.
                        The SM monitor drains to whichever GPU is more idle.
@@ -1141,14 +1137,13 @@ def evaluate(rate, cfg, prompts, preds, debug_kv=False):
     rr_b_arr  = generate_poisson_arrivals(len(rr_b), half_rate, RANDOM_SEED+1)
     all_arr   = generate_poisson_arrivals(n, rate, RANDOM_SEED)
 
-    # ── Per-prompt token budgets (classifier-matched) ─────────────────────────
+    # ── Per-prompt token budgets (identical for all prompts) ──────────────────
     # Applied to ALL methods so the only variable is routing strategy.
-    # SHORT predicted → max_tokens=512 | LONG predicted → max_tokens=2048
     all_budgets = [MAX_TOKENS_SHORT if p == 0 else MAX_TOKENS_LONG for p in preds]
     rr_a_budgets = [all_budgets[i] for i in range(0, n, 2)]
     rr_b_budgets = [all_budgets[i] for i in range(1, n, 2)]
 
-    n_short_budget = sum(1 for b in all_budgets if b == MAX_TOKENS_SHORT)
+    n_short_budget = sum(1 for p in preds if p == 0)
     n_long_budget  = n - n_short_budget
     print(f"  Token budgets (applied to ALL methods):")
     print(f"    SHORT ({n_short_budget} prompts) → max_tokens={MAX_TOKENS_SHORT}")
