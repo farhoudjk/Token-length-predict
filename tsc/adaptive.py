@@ -1,7 +1,9 @@
 """Adaptive knees: TAILOR whose per-GPU admission limits move at run time.
 
-python adaptive.py MODEL [smoke|quick]     (resumable: finished runs are skipped)
+python adaptive.py MODEL [smoke|quick|long]     (resumable: finished runs are skipped)
 quick = rates 40 and 72, one repetition; the full study then reuses those runs
+long  = 3000 requests (evaluation pool three times, every copy with its own seed), so load outlasts the KV fill-up;
+        uses the targets already chosen by the tuning runs
 
 Every PERIOD, per GPU:
   CUT   limit x0.8   if KV >= 0.90 or a preemption happened   (then wait COOLDOWN)
@@ -137,7 +139,7 @@ async def lengths(model, clf):
     return {"TAILOR_ADAPT": (T(L[~pl]), T(L[pl])), "TAILOR_ADAPT_NC": (T(L), T(L)), "TAILOR_ADAPT_OR": (T(L[~tl]), T(L[tl]))}
 
 
-async def main(model, smoke, quick=False):
+async def main(model, smoke, quick=False, long=False):
     clf = Classifier(MODELS[model]["clf"]); reqs = load_prompts(model, "eval"); prof = await profile(model)
     CTX["start"] = [prof["M_short"], prof["M_long"]]; CTX["tables"] = await lengths(model, clf)
     AD = ["TAILOR_ADAPT", "TAILOR_ADAPT_NC", "TAILOR_ADAPT_OR"]; CTX["target"] = dict.fromkeys(AD, 0.15)
@@ -165,6 +167,13 @@ async def main(model, smoke, quick=False):
             for m in AD: await execute(sv, model, m, 72, 0, "smokeA", clf, None, reqs)
         return
     rates = [40, 72] if quick else RATES
+    if long:
+        CTX["oracle"] = oracle() * 3; CTX["target"] = json.load(open(OUT / model / "adapt_target.json"))
+        reqs = reqs * 3
+        for r in (40, 72):
+            await batch(C, [("long", m, r, 0) for m in ["STATIC_RR"] + AD])
+            for m in (500, 320): await batch([m, m], [("long", "STATIC_RR", r, 0)])
+        return
     for m in STATIC + WIDE: await batch([m, m], [("sweep", "STATIC_RR", r, 100) for r in rates])
     CTX["oracle"] = oracle()
     B = {r: pick({m: load(model, "sweep", "STATIC_RR", [m, m], r, 100)["summary"] for m in STATIC + WIDE}) for r in rates}
@@ -181,4 +190,4 @@ async def main(model, smoke, quick=False):
         print(f"REP {rep} DONE", flush=True)
 
 if __name__ == "__main__":
-    asyncio.run(main(sys.argv[1], "smoke" in sys.argv[2:], "quick" in sys.argv[2:]))
+    asyncio.run(main(sys.argv[1], "smoke" in sys.argv[2:], "quick" in sys.argv[2:], "long" in sys.argv[2:]))
