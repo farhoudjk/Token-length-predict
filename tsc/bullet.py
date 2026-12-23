@@ -15,6 +15,7 @@ Bullet's / SGLang's own. Preemptions are SGLang's "retracted" requests, read fro
 """
 import asyncio, os, re, subprocess, sys, time
 import aiohttp, numpy as np, orjson
+from huggingface_hub import hf_hub_download
 import harness
 from harness import Servers, Run, execute, PORTS, LOGS, OUT
 from common import *
@@ -28,6 +29,8 @@ MEM = os.environ.get("BULLET_MEM", "0.85")
 def mps(on):
     if on:
         for d in MENV.values(): os.makedirs(d, exist_ok=True)
+        subprocess.run(["nvidia-cuda-mps-control"], input=b"quit\n", env=dict(os.environ, **MENV), timeout=60, capture_output=True)
+        time.sleep(3)                             # one left over by an interrupted run of this script (own pipe directory)
         subprocess.run(["nvidia-cuda-mps-control", "-d"], env=dict(os.environ, **MENV), check=True)
     else:
         subprocess.run(["nvidia-cuda-mps-control"], input=b"quit\n", env=dict(os.environ, **MENV), timeout=60)
@@ -41,9 +44,11 @@ class SGServers(Servers):
         if self.bullet: mps(True)
         for g in (0, 1):
             env = {k: v for k, v in os.environ.items() if not k.startswith("CUDA_MPS")}
+            env["PATH"] = f"{PY.parent}:{env['PATH']}"      # flashinfer compiles its kernels with ninja
+            env["CUDA_HOME"] = str(WORK / "ext" / "cuda126")   # ... and does not link with the CUDA 13 compiler of this machine
             env.update(CUDA_VISIBLE_DEVICES=str(g), **(MENV if self.bullet else {}))
             lp = LOGS / f"server_{self.model}_{'bullet' if self.bullet else 'sglang'}_gpu{g}.log"; self.logs.append(lp)
-            cmd = [str(PY), "-m", "sglang.launch_server", "--model-path", MODELS[self.model]["id"], "--served-model-name", "m",
+            cmd = [str(PY), "-m", "sglang.launch_server", "--model-path", os.path.dirname(hf_hub_download(MODELS[self.model]["id"], "config.json", local_files_only=True)), "--served-model-name", "m",
                    "--host", "127.0.0.1", "--port", str(PORTS[g]), "--dtype", "float16", "--context-length", str(MAX_MODEL_LEN),
                    "--mem-fraction-static", MEM, "--disable-radix-cache", "--enable-metrics", "--log-level-http", "warning"]
             if self.bullet: cmd += ["--enable-bullet-engine", "--mps-pipe-dir", MENV["CUDA_MPS_PIPE_DIRECTORY"]]
