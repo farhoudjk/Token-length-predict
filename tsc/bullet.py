@@ -1,7 +1,7 @@
 """Bullet (ASPLOS'26) as a baseline: one Bullet server per GPU, requests spread round-robin.
 
   python bullet.py mistral7b smoke      GPU-partition self-test, then 100 requests at 8 req/s on Bullet
-  python bullet.py mistral7b run        the same 100-request check, then 3000 requests at 72 and 40 req/s on Bullet
+  python bullet.py mistral7b run        the same 100-request check, then 3000 requests at 8, 40 and 72 req/s on Bullet
   python bullet.py mistral7b plain      the same on plain SGLang
 
 BULLET_RR  github.com/zejia-lin/BulletServe @ c4aa493 with the command line of its README
@@ -76,10 +76,15 @@ class SGServers(Servers):
         return float(sum(map(int, re.findall(r"#retracted_reqs: (\d+)", self.logs[g].read_text(errors="replace")))))
 
 
+STATE = {}                                    # finished requests of the current run
+
+
 class SGRun(Run):
     extra = {}      # min_tokens >= 1 makes this SGLang version suppress the end token for good: every answer runs to max_tokens
 
-    async def handle(self, i): await self.send(i, i % 2)
+    async def handle(self, i):
+        await self.send(i, i % 2)
+        if "err" not in self.rec[i]: STATE["done"] = STATE.get("done", 0) + 1
 
     async def kv_size(self):
         async with self.http.get(f"http://127.0.0.1:{PORTS[0]}/get_server_info") as r: d = await r.json(content_type=None)
@@ -136,12 +141,15 @@ async def main(model, what):
         async with SGServers(model, True) as sv: await smoke(sv, model)
         return
     reqs = load_prompts(model, "eval") * 3
-    for bullet, name in [(what == "run", NAME[what == "run"])]:
-        todo = [r for r in (72, 40) if not (OUT / model / f"long__{name}__M0-0__r{r}__s0.json").exists()]
-        if todo:
+    bullet = what == "run"; name = NAME[bullet]
+    for r in (8, 40, 72):                       # low load first; fresh servers per rate, so one failure does not spoil the next
+        if (OUT / model / f"long__{name}__M0-0__r{r}__s0.json").exists(): continue
+        try:
             async with SGServers(model, bullet) as sv:
-                await smoke(sv, model)
-                for r in todo: await execute(sv, model, name, r, 0, "long", None, None, reqs, run=SGRun)
+                await smoke(sv, model); STATE.clear()
+                await asyncio.wait_for(execute(sv, model, name, r, 0, "long", None, None, reqs, run=SGRun), 840)
+        except Exception as e:                  # lost requests never return: vLLM needs 6-8 minutes for the same traffic
+            print(f"{name} RATE {r} FAILED: {type(e).__name__}; finished {STATE.get('done', 0)} of {len(reqs)}", flush=True)
     print("BULLET DONE", flush=True)
 
 if __name__ == "__main__": asyncio.run(main(*sys.argv[1:3]))
