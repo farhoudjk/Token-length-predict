@@ -76,7 +76,7 @@ class ARun(Run):
         self.fixed = self.method == "TAILOR_FIXQ"; self.first = "ADAPT3" in self.method
         self.whole = self.first or "ADAPT2" in self.method
         self.base = self.method.replace("ADAPT2", "ADAPT").replace("ADAPT3", "ADAPT").replace("_OR2", "_OR")
-        if self.base == "TAILOR_ADAPT_LV": self.Z = {}; self.lm = [CTX["live"].start] * 2; self.learned = []
+        if self.base == "TAILOR_ADAPT_LV": self.Z = {}; self.lm = [CTX["live"].start] * 2; self.learned = []; self.need = []
         if self.first: self.queue = ClassLine(lambda i: int(self.rec[i]["p_long"] > .5))
         self.adapt = self.fixed or self.method.startswith("TAILOR_ADAPT"); self.trace = []; self.last = [None, None]
         if self.adapt:
@@ -97,9 +97,8 @@ class ARun(Run):
         if self.base in ("TAILOR_ADAPT_NC", "TAILOR_FIXQ"):
             self.rec[i]["p_long"] = 0.; return await self.tailor(i, i % 2)
         if self.base == "TAILOR_ADAPT_LV":
-            self.Z[i] = await asyncio.get_running_loop().run_in_executor(CTX["live"].emb, features, self.reqs[i]["prompt"])
-            self.rec[i]["t_clf"] = self.now() - self.rec[i]["t_arr"]; p = self.rec[i]["p_first"] = self.judge(i)
-            self.rec[i]["p_long"] = p; return await self.tailor(i, int(p > .5))
+            self.need.append(i); self.rec[i]["p_long"] = 1.          # not classified yet: LONG until the classifier has read it
+            return await self.tailor(i, min((0, 1), key=self.score))   # nobody waits for the classifier
         if self.base == "TAILOR_ADAPT_RND":         # placebo: the classifier's answer for some other prompt
             p = self.clf.predict(self.reqs[CTX["perm"][i]]["prompt"]); self.rec[i]["p_long"] = p; return await self.tailor(i, int(p > .5))
         if self.base == "TAILOR_ADAPT_MD":
@@ -155,38 +154,55 @@ class ARun(Run):
         if not self.adapt: return await super().drain_guarded()
         if self.fixed: return await super().drain_guarded()
         c = asyncio.create_task(self.control())
-        lv = asyncio.create_task(self.learn()) if self.base == "TAILOR_ADAPT_LV" else None
+        lv = [asyncio.create_task(x) for x in (self.learn(), self.read(), self.read(), self.read())] if self.base == "TAILOR_ADAPT_LV" else []
         await (self.drain_class_first() if self.first else super().drain_guarded())
-        if lv:
-            if lv.done(): lv.result()
-            lv.cancel()
+        for t in lv:
+            if t.done(): t.result()
+            t.cancel()
         if c.done(): c.result()                    # surface a controller crash: the run is then not saved
         c.cancel()
 
     def judge(self, i):
         w, b = self.lm[i % 1000 % 2]; return float(1 / (1 + np.exp(-(self.Z[i] @ w + b))))
 
+    def resort(self):
+        """classify everybody who waits (and has been read) with the current models; order inside a class stays arrival order"""
+        W = sorted([*self.queue.q[0], *self.queue.q[1]]); ch = 0
+        for i in W:
+            if i in self.Z: p = self.judge(i); ch += (p > .5) != (self.rec[i]["p_long"] > .5); self.rec[i]["p_long"] = p
+        self.queue.q = (deque(i for i in W if self.rec[i]["p_long"] <= .5), deque(i for i in W if self.rec[i]["p_long"] > .5))
+        return len(W), ch
+
+    async def read(self):
+        """one of several readers: takes up to 32 new requests at a time"""
+        loop = asyncio.get_running_loop()
+        while True:
+            if not self.need: await asyncio.sleep(0.02); continue
+            I, self.need = self.need[:32], self.need[32:]
+            Z = await loop.run_in_executor(CTX["live"].emb, features, [self.reqs[i]["prompt"] for i in I])
+            for i, z in zip(I, Z):
+                self.Z[i] = z; self.rec[i]["p_first"] = self.judge(i); self.rec[i]["t_clf"] = self.now() - self.rec[i]["t_arr"]
+            self.resort()
+
     async def learn(self):
         """refit on what is known so far, then classify everybody who still waits again"""
         loop = asyncio.get_running_loop(); th = MODELS[CTX["model"]]["theta"]; known = {}; used = 0
         while True:
             await asyncio.sleep(0.5)
-            for i in list(self.Z):
-                if i not in known:
-                    n = self.rec[i].get("n_out")
-                    if n is not None: known[i] = int(n > th)
-                    elif self.prog[i] > th: known[i] = 1
+            # in order of start, up to the first request whose class is still open: otherwise the first lessons are all SHORT
+            for i in sorted((i for i in self.Z if i not in known and "t_send" in self.rec[i]), key=lambda i: self.rec[i]["t_send"]):
+                n = self.rec[i].get("n_out")
+                if n is not None: known[i] = int(n > th)
+                elif self.prog[i] > th: known[i] = 1
+                elif "err" not in self.rec[i]: break
             if len(known) < used + 20: continue
             used = len(known); t = self.now(); jobs = []
             for f in (0, 1):                       # model f judges prompts of fold f and learns from the other fold only
                 I = [i for i in known if i % 1000 % 2 != f][-KEEP:]
                 jobs.append(loop.run_in_executor(CTX["live"].fits, fit, np.stack([self.Z[i] for i in I]) if I else np.zeros((0, 774)),
                                                  np.array([known[i] for i in I], int)))
-            self.lm = list(await asyncio.gather(*jobs)); W = sorted([*self.queue.q[0], *self.queue.q[1]]); ch = 0
-            for i in W:
-                p = self.judge(i); ch += (p > .5) != (self.rec[i]["p_long"] > .5); self.rec[i]["p_long"] = p
-            self.queue.q = (deque(i for i in W if self.rec[i]["p_long"] <= .5), deque(i for i in W if self.rec[i]["p_long"] > .5))
-            self.learned.append([round(t, 1), used, sum(known.values()), len(W), ch, round(self.now() - t, 2)])
+            self.lm = list(await asyncio.gather(*jobs)); w, ch = self.resort()
+            self.learned.append([round(t, 1), used, sum(known.values()), w, ch, round(self.now() - t, 2)])
 
     async def drain_class_first(self):
         """drain_guarded with one difference: which waiting request the chosen GPU takes"""
