@@ -46,7 +46,7 @@ def make_router(spec, m_seqs, sm):
     if kind == "preserve":
         return PreServe()
     return Tailor(m_seqs, lambda i: 0.0, sm, spec.get("params"),
-                  spec.get("route_by_class", True), spec.get("load_aware", True))
+                  spec.get("route_by_class", True), spec.get("use_kv", True))
 
 
 def run_experiment(model, specs, rates, seeds, out_dir, server_factory=None,

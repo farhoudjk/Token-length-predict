@@ -76,3 +76,17 @@ def test_preserve_load_is_released_per_request():
     assert sum(r.prefill) == 0
     r.on_done(req)
     assert sum(r.expected) == 0 and sum(r.prefill) == 0
+
+
+def test_ablations_remove_one_component_each():
+    import ablation_study as abl
+    s = {v["name"]: v for v in abl.build_specs(list(abl.VARIANTS), [300, 128], 200)}
+    assert list(s) == ["TAILOR", "NoKnee", "NoSplit", "Fixed500", "NoKV"]
+    assert s["NoKnee"]["m_seqs"] == s["NoSplit"]["m_seqs"] == [200, 200]
+    assert s["NoSplit"]["route_by_class"] is False and "route_by_class" not in s["NoKnee"]
+    assert s["Fixed500"]["clf_dir"] == "deploy/ablation_t500"
+    with pytest.raises(SystemExit):
+        abl.build_specs(["NoKnee"], [300, 128])
+    kv = lambda i: 0.5
+    assert routing.Tailor([10, 10], kv, kv)._score(0) == 0.5
+    assert routing.Tailor([10, 10], kv, kv, use_kv=False)._score(0) == 0.0

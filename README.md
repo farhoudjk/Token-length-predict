@@ -46,7 +46,7 @@ pytest -q tests                      # no GPU needed
 M=mistralai/Mistral-7B-Instruct-v0.2
 python phase3_evaluation/rq4_evaluation.py --model $M --rate 56 --seeds 0 --methods STATIC,TAILOR   # smoke run
 python phase3_evaluation/rq4_evaluation.py --model $M --methods STATIC,TAILOR,PRESERVE              # 5 rates x 5 seeds
-python phase3_evaluation/ablation_study.py --model $M
+python phase3_evaluation/ablation_study.py --model $M --mixed-m-seq <N>   # N: see Ablations
 python phase3_evaluation/sensitivity_analysis.py --model $M
 ```
 
@@ -72,6 +72,19 @@ Output in `results/<experiment>/<model>/`:
 * **PreServe (routing tier only):** mLSTM length prediction and least-`load_5` routing; no instance scaling.
 * **TensorRT-LLM-M:** two `trtllm-serve` workers, round-robin, `max_batch_size` M. Its KV memory
   fraction is defined differently from vLLM's; state this in the paper.
+
+## Ablations
+
+| Variant | What is removed | Per-GPU M_Seq |
+|---|---|---|
+| `TAILOR` | nothing | SHORT / LONG knees |
+| `NoKnee` | per-class knees | N / N |
+| `NoSplit` | SHORT/LONG split (GPUs alternate) | N / N |
+| `Fixed500` | per-model threshold (classifier trained at 500) | SHORT / LONG knees |
+| `NoKV` | KV term of the load score (in-flight count stays) | SHORT / LONG knees |
+
+N is one M_Seq profiled on the mixed SHORT+LONG workload. `knee_new.py` does not produce it, so pass
+it as `--mixed-m-seq` (or write it to `profiles/<model>/mixed_m_seq` for the run script).
 
 ## Changes from the `FSE_Run` code
 

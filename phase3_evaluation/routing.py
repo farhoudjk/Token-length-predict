@@ -36,21 +36,21 @@ class RoundRobin(Router):
 
 class Tailor(Router):
     """Class-matched routing, spillover, overflow queue and SM work stealing.
-    route_by_class / load_aware are the ablation switches."""
+    route_by_class / use_kv are the ablation switches."""
     needs_class = True
 
-    def __init__(self, m_seqs, kv, sm, params=None, route_by_class=True, load_aware=True):
+    def __init__(self, m_seqs, kv, sm, params=None, route_by_class=True, use_kv=True):
         super().__init__()
         self.m_seqs, self.kv, self.sm = m_seqs, kv, sm     # kv(i), sm(i) are callables
         self.p = dict(S.ROUTING, **(params or {}))
-        self.route_by_class, self.load_aware = route_by_class, load_aware
+        self.route_by_class, self.use_kv = route_by_class, use_kv
         self.active = [0, 0]
         self.long_on_short = 0
         self.queue = asyncio.Queue()
         self.task = None
 
     def _score(self, s):
-        return self.active[s] / self.m_seqs[s] + self.kv(s)
+        return self.active[s] / self.m_seqs[s] + (self.kv(s) if self.use_kv else 0.0)
 
     def _capped(self, s, req):
         return s == 0 and req["pred"] == 1 and self.long_on_short >= self.p["max_steal"]
@@ -65,8 +65,6 @@ class Tailor(Router):
     async def acquire(self, req):
         pref = req["pred"] if self.route_by_class else req["i"] % 2
         alt = 1 - pref
-        if not self.load_aware:
-            return self._assign(pref, req)
         if self._score(pref) <= self._score(alt) + self.p["class_bonus"]:
             return self._assign(pref, req)
         if self._score(alt) < self.p["delta_kv"] and not self._capped(alt, req):

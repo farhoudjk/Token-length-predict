@@ -24,6 +24,13 @@ for entry in "${MODELS[@]}"; do
   fi
   python phase3_evaluation/rq4_evaluation.py --model "$model" --instance-cfg "profiles/$tag/instance_configs.json" \
     --methods STATIC,TAILOR,PRESERVE
-  python phase3_evaluation/ablation_study.py --model "$model" --instance-cfg "profiles/$tag/instance_configs.json" \
+  # NoKnee and NoSplit need the M_Seq profiled on the mixed workload, one number in this file.
+  abl=(--variants TAILOR,Fixed500,NoKV)
+  if [[ -f "profiles/$tag/mixed_m_seq" ]]; then
+    abl=(--mixed-m-seq "$(<"profiles/$tag/mixed_m_seq")")
+  else
+    echo "$tag: profiles/$tag/mixed_m_seq missing, skipping NoKnee and NoSplit" >&2
+  fi
+  python phase3_evaluation/ablation_study.py --model "$model" --instance-cfg "profiles/$tag/instance_configs.json" "${abl[@]}" \
     --t500-dir "deploy/ablation_t500$(case $tag in *Nemo*) echo _nemo;; *Llama-2-7B*) echo _llama2_7b;; *13B*) echo _llama2_13b;; *Llama-8B*) echo _deepseek_8b;; *14B*) echo _deepseek_14b;; esac)"
 done
