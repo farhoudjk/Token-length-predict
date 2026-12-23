@@ -1,6 +1,6 @@
 """Adaptive knees: TAILOR whose per-GPU admission limits move at run time.
 
-python adaptive.py MODEL [smoke|quick|long]     (resumable: finished runs are skipped)
+python adaptive.py MODEL [smoke|quick|long|fixq]     (resumable: finished runs are skipped)
 quick = rates 40 and 72, one repetition; the full study then reuses those runs
 long  = 3000 requests (evaluation pool three times, every copy with its own seed), so load outlasts the KV fill-up;
         uses the targets already chosen by the tuning runs
@@ -14,6 +14,7 @@ using the length distribution of its class measured on the profiling pool (never
 
 TAILOR_ADAPT     classes from the TAILOR classifier
 TAILOR_ADAPT_NC  same controller and start, no classes (round-robin preference, one length distribution)
+TAILOR_FIXQ      no classes, same shared queue, but the limits never move: separates the queue from the adaptation
 TAILOR_ADAPT_OR  same, true classes: majority outcome of independent rep-100 generations. Upper bound, not deployable.
 """
 import harness
@@ -38,10 +39,11 @@ def remaining_table(lens):
 class ARun(Run):
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
-        self.adapt = self.method.startswith("TAILOR_ADAPT"); self.trace = []; self.last = [None, None]
+        self.fixed = self.method == "TAILOR_FIXQ"
+        self.adapt = self.fixed or self.method.startswith("TAILOR_ADAPT"); self.trace = []; self.last = [None, None]
         if self.adapt:
-            self.M = list(CTX["start"]); self.on = [set(), set()]
-            self.tab = CTX["tables"][self.method]
+            self.M = list(CTX["fix"] if self.fixed else CTX["start"]); self.on = [set(), set()]
+            self.tab = CTX["tables"]["TAILOR_ADAPT_NC" if self.fixed else self.method]
 
     async def metrics(self, g):
         d = await super().metrics(g); self.last[g] = (time.perf_counter(), d); return d
@@ -53,7 +55,7 @@ class ARun(Run):
         finally: self.on[g].discard(i)
 
     async def handle(self, i):
-        if self.method == "TAILOR_ADAPT_NC":
+        if self.method in ("TAILOR_ADAPT_NC", "TAILOR_FIXQ"):
             self.rec[i]["p_long"] = 0.; return await self.tailor(i, i % 2)
         if self.method == "TAILOR_ADAPT_OR":
             c = CTX["oracle"][i]; self.rec[i]["p_long"] = float(c); return await self.tailor(i, c)
@@ -98,6 +100,7 @@ class ARun(Run):
 
     async def drain_guarded(self):
         if not self.adapt: return await super().drain_guarded()
+        if self.fixed: return await super().drain_guarded()
         c = asyncio.create_task(self.control())
         await super().drain_guarded()
         if c.done(): c.result()                    # surface a controller crash: the run is then not saved
@@ -107,7 +110,7 @@ class ARun(Run):
         d = await super().go()
         if self.adapt:
             d["trace"] = self.trace
-            d["ctl"] = dict(start=CTX["start"], target=CTX["target"][self.method], ceil=CEIL, step=STEP, cut=CUT,
+            d["ctl"] = dict(start=CTX["fix"] if self.fixed else CTX["start"], target=CTX["target"].get(self.method), ceil=CEIL, step=STEP, cut=CUT,
                             period=PERIOD, cooldown=COOLDOWN, horizon=HORIZON)
         return d
 
@@ -139,7 +142,7 @@ async def lengths(model, clf):
     return {"TAILOR_ADAPT": (T(L[~pl]), T(L[pl])), "TAILOR_ADAPT_NC": (T(L), T(L)), "TAILOR_ADAPT_OR": (T(L[~tl]), T(L[tl]))}
 
 
-async def main(model, smoke, quick=False, long=False):
+async def main(model, smoke, quick=False, long=False, fixq=False):
     clf = Classifier(MODELS[model]["clf"]); reqs = load_prompts(model, "eval"); prof = await profile(model)
     CTX["start"] = [prof["M_short"], prof["M_long"]]; CTX["tables"] = await lengths(model, clf)
     AD = ["TAILOR_ADAPT", "TAILOR_ADAPT_NC", "TAILOR_ADAPT_OR"]; CTX["target"] = dict.fromkeys(AD, 0.15)
@@ -165,6 +168,13 @@ async def main(model, smoke, quick=False, long=False):
         harness.OUT = WORK / "results_smoke"
         async with Servers(model, C) as sv:
             for m in AD: await execute(sv, model, m, 72, 0, "smokeA", clf, None, reqs)
+        return
+    if fixq:
+        reqs = reqs * 3
+        async with Servers(model, C) as sv:
+            for m in (240, 180):
+                CTX["fix"] = [m, m]
+                for r in (40, 72): await execute(sv, model, "TAILOR_FIXQ", r, 0, f"longfix{m}", clf, None, reqs)
         return
     if not quick:                                  # low fixed limits under sustained load, where adaptive settles
         short_reqs, reqs = reqs, reqs * 3
@@ -195,4 +205,4 @@ async def main(model, smoke, quick=False, long=False):
         print(f"REP {rep} DONE", flush=True)
 
 if __name__ == "__main__":
-    asyncio.run(main(sys.argv[1], "smoke" in sys.argv[2:], "quick" in sys.argv[2:], "long" in sys.argv[2:]))
+    asyncio.run(main(sys.argv[1], "smoke" in sys.argv[2:], "quick" in sys.argv[2:], "long" in sys.argv[2:], "fixq" in sys.argv[2:]))
